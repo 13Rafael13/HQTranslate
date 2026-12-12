@@ -13,11 +13,11 @@ object SfxFilter {
         "WHOOSH", "SWOOSH", "SWISH", "SLASH", "SHING", "CLANG", "CLANK", "THUD",
         "THUMP", "BUMP", "SPLASH", "SPLAT", "ZAP", "FZZT", "BZZT", "KABOOM",
         "ROAR", "GROWL", "HISS", "GASP", "GULP", "SIGH", "COUGH", "SNIFF",
-        "CLICK", "CLACK", "TICK", "TOCK", "RING", "BEEP", "DING", "DONG",
-        "RUMBLE", "SHAKE", "STOMP", "STEP", "TAP", "KNOCK", "CREAK", "SCREECH",
-        "FLAP", "RUSTLE", "DRIP", "DROP", "POOF", "PUFF", "FWOOSH", "VROOM",
+        "CLICK", "CLACK", "TICK", "TOCK", "BEEP", "DING", "DONG",
+        "RUMBLE", "STOMP", "KNOCK", "CREAK", "SCREECH",
+        "FLAP", "RUSTLE", "DRIP", "POOF", "PUFF", "FWOOSH", "VROOM",
         "ZOOM", "ZIP", "WHIR", "HUM", "BUZZ", "CRUNCH", "CHOMP", "MUNCH",
-        "SLAP", "SMACK", "PUNCH", "KICK", "WHACK", "BONK", "BOING", "PING",
+        "SLAP", "SMACK", "WHACK", "BONK", "BOING", "PING",
         "SFX", "FX", "BLAM", "KRAK", "SKRRT", "SHAA", "FWIP", "THWIP",
         // Spanish comic SFX
         "PUM", "BUM", "ZAS", "PLAF", "PAF", "CRAC", "CHAS", "PLASH", "CATAPUM",
@@ -42,11 +42,14 @@ object SfxFilter {
     private val pureNumberRegex = Regex("^[0-9.,#:/-]+$")
     private val stripPunctuationRegex = Regex("[!?¡¿.,~*\\-'\"！？。、・…「」『』【】（）()〜～]")
     private val latinLettersAndAccentsRegex = Regex("^[A-ZÁÉÍÓÚÜÑÀÈÌÒÙÂÊÎÔÛÃÕÇ]+$")
+    private val whitespaceRegex = Regex("\\s+")
     private const val LATIN_VOWELS = "AEIOUYÁÉÍÓÚÜÀÈÌÒÙÂÊÎÔÛÃÕ"
 
     /**
      * Returns true if the detected text block is likely an onomatopoeia / visual sound effect
      * or non-translatable noise (like page numbers or stray punctuation).
+     * Single-character CJK/Hangul utterances (such as "何？", "誰？", "왜?", "뭐?", "응!") are
+     * preserved unless explicitly listed in cjkKoreanSfxTokens.
      */
     fun isLikelySfx(rawText: String): Boolean {
         val trimmed = rawText.trim()
@@ -55,9 +58,12 @@ object SfxFilter {
         if (pureNumberRegex.matches(trimmed)) return true
 
         val cleaned = trimmed.replace(stripPunctuationRegex, "").trim()
-        if (cleaned.length <= 1) return true
+        if (cleaned.isEmpty()) return true
+        if (cleaned.codePointCount(0, cleaned.length) <= 1 && !containsCjkOrHangul(cleaned)) {
+            return true
+        }
 
-        val words = cleaned.split(Regex("\\s+")).filter { it.isNotBlank() }
+        val words = cleaned.split(whitespaceRegex).filter { it.isNotBlank() }
         if (words.isEmpty()) return true
 
         // Multi-sentence dialogue is almost never an SFX
@@ -88,6 +94,23 @@ object SfxFilter {
             }
         }
 
+        return false
+    }
+
+    private fun containsCjkOrHangul(text: String): Boolean {
+        var i = 0
+        while (i < text.length) {
+            val cp = text.codePointAt(i)
+            val script = Character.UnicodeScript.of(cp)
+            if (script == Character.UnicodeScript.HAN ||
+                script == Character.UnicodeScript.HIRAGANA ||
+                script == Character.UnicodeScript.KATAKANA ||
+                script == Character.UnicodeScript.HANGUL
+            ) {
+                return true
+            }
+            i += Character.charCount(cp)
+        }
         return false
     }
 

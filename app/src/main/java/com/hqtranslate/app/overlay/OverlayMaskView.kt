@@ -11,6 +11,7 @@ import android.os.SystemClock
 import android.text.Layout
 import android.text.StaticLayout
 import android.text.TextPaint
+import android.util.TypedValue
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewConfiguration
@@ -28,7 +29,7 @@ import kotlin.math.hypot
  * - Tap outside any bubble -> closes active peek toolbar, or dismisses the overlay
  * - Double-tap on any bubble (Ideia 6) -> opens quick-edit & glossary card right over the screen
  * - Long-press on a bubble (Ideia 7) -> keeps bubble in peek mode showing original text + floating
- *   action toolbar with "🔊 Ouvir", "📋 Copiar", and "✕"
+ *   action toolbar with "Ouvir", "Copiar", and "X"
  * - Floating text over artwork (Ideia 5) -> rendered in a sleek dark translucent pill with soft white/violet stroke
  */
 @SuppressLint("ViewConstructor")
@@ -40,17 +41,40 @@ class OverlayMaskView(
     private val onCopyOriginal: (TextBubble) -> Unit = {}
 ) : View(context) {
 
+    private data class LayoutCacheKey(
+        val bubbleId: Int,
+        val displayText: String,
+        val left: Int,
+        val top: Int,
+        val right: Int,
+        val bottom: Int,
+        val textColor: Int,
+        val isNarration: Boolean
+    )
+
     private var bubbles: List<TextBubble> = emptyList()
     private var statusBadgeText: String = ""
     private var peekingBubbleId: Int? = null
     private var justEnteredPeek: Boolean = false
+    private var downInsidePeekBar: Boolean = false
 
     private val density = resources.displayMetrics.density
+    private val scaledDensity = TypedValue.applyDimension(
+        TypedValue.COMPLEX_UNIT_SP,
+        1f,
+        resources.displayMetrics
+    )
+    private val minTextSizePx = 10f * scaledDensity
+    private val maxTextSizePx = 22f * scaledDensity
+
     private val touchSlop = ViewConfiguration.get(context).scaledTouchSlop
     private var downX = 0f
     private var downY = 0f
     private var lastTapBubbleId: Int? = null
     private var lastTapTimeMs: Long = 0L
+
+    // Pre-allocated screen coordinate buffer for display cutout defense
+    private val screenLocation = IntArray(2)
 
     private val longPressRunnable = Runnable {
         val hit = findBubbleAt(downX, downY)
@@ -72,7 +96,7 @@ class OverlayMaskView(
 
     private val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
-        strokeWidth = 2.5f
+        strokeWidth = 1.2f * density
     }
 
     private val artShadowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -116,7 +140,7 @@ class OverlayMaskView(
     private val peekBtnTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.WHITE
         textAlign = Paint.Align.CENTER
-        textSize = 13f * density
+        textSize = 13f * scaledDensity
         typeface = boldTypeface
     }
 
@@ -131,7 +155,7 @@ class OverlayMaskView(
 
     private val badgeTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.WHITE
-        textSize = 30f
+        textSize = 13f * scaledDensity
         typeface = boldTypeface
     }
 
@@ -149,8 +173,8 @@ class OverlayMaskView(
     private val copyBtnRect = RectF()
     private val closeBtnRect = RectF()
 
-    // Cached StaticLayouts per bubble id to avoid rebuilding layouts every draw frame
-    private val layoutCache = HashMap<Int, StaticLayout>()
+    // Incremental StaticLayout cache keyed by (bubble.id, displayText, bounds, style)
+    private val layoutCache = HashMap<LayoutCacheKey, StaticLayout>()
 
     fun updateBubbles(
         newBubbles: List<TextBubble>,
@@ -158,28 +182,59 @@ class OverlayMaskView(
         scanZone: ScanZone,
         fromCache: Boolean,
         stage2Running: Boolean,
-        customBadgeSuffix: String = ""
+        customBadgeSuffix: String = "",
+        progressLabel: String = ""
     ) {
         bubbles = newBubbles
-        layoutCache.clear()
+        pruneStaleLayoutCache(newBubbles)
         if (peekingBubbleId != null && newBubbles.none { it.id == peekingBubbleId }) {
             peekingBubbleId = null
+            downInsidePeekBar = false
         }
         val modeLabel = if (comicMode == DetectedComicMode.MANGA_RTL) "Mangá ←" else "HQ →"
         statusBadgeText = buildString {
             append(modeLabel)
             if (scanZone.shortBadge.isNotEmpty()) append(" • ${scanZone.shortBadge}")
             if (customBadgeSuffix.isNotEmpty()) append(" • $customBadgeSuffix")
+            if (progressLabel.isNotBlank()) append(" • $progressLabel")
             if (fromCache) append(" • Cache")
-            else if (stage2Running) append(" • Ajustando...")
+            else if (stage2Running && progressLabel.isBlank()) append(" • Ajustando...")
         }
         invalidate()
+    }
+
+    private fun pruneStaleLayoutCache(newBubbles: List<TextBubble>) {
+        if (newBubbles.isEmpty()) {
+            layoutCache.clear()
+            return
+        }
+        if (layoutCache.isEmpty()) return
+        val activeById = HashMap<Int, TextBubble>(newBubbles.size * 2)
+        for (i in newBubbles.indices) {
+            val b = newBubbles[i]
+            activeById[b.id] = b
+        }
+        val iter = layoutCache.entries.iterator()
+        while (iter.hasNext()) {
+            val key = iter.next().key
+            val b = activeById[key.bubbleId]
+            if (b == null ||
+                b.displayText != key.displayText ||
+                b.bounds.left != key.left ||
+                b.bounds.top != key.top ||
+                b.bounds.right != key.right ||
+                b.bounds.bottom != key.bottom
+            ) {
+                iter.remove()
+            }
+        }
     }
 
     fun clearPeek() {
         if (peekingBubbleId != null) {
             peekingBubbleId = null
             justEnteredPeek = false
+            downInsidePeekBar = false
             invalidate()
         }
     }
@@ -192,9 +247,24 @@ class OverlayMaskView(
 
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
-        if (bubbles.isEmpty()) return
+        if (bubbles.isEmpty() && statusBadgeText.isBlank()) return
+
+        // Display cutout defense: align screen-absolute bubble coordinates even if OEM shifts window
+        getLocationOnScreen(screenLocation)
+        val screenOriginX = screenLocation[0].toFloat()
+        val screenOriginY = screenLocation[1].toFloat()
 
         var activePeekBubble: TextBubble? = null
+
+        canvas.save()
+        canvas.translate(-screenOriginX, -screenOriginY)
+
+        val edgePad = 2f * density
+        val minBoundX = screenOriginX + edgePad
+        val maxBoundX = screenOriginX + width.toFloat() - edgePad
+        val minBoundY = screenOriginY + edgePad
+        val maxBoundY = screenOriginY + height.toFloat() - edgePad
+        val minBoxSpan = 8f * density
 
         for (i in bubbles.indices) {
             val bubble = bubbles[i]
@@ -202,17 +272,40 @@ class OverlayMaskView(
                 activePeekBubble = bubble
                 // Draw subtle glowing outline while peeking at the original lettering
                 bubbleRect.set(bubble.bounds)
-                bubbleRect.inset(-6f, -4f)
-                canvas.drawRoundRect(bubbleRect, 14f, 14f, peekOutlinePaint)
+                bubbleRect.inset(-3f * density, -2f * density)
+                val peekRadius = 7f * density
+                canvas.drawRoundRect(bubbleRect, peekRadius, peekRadius, peekOutlinePaint)
                 continue
             }
 
             bubbleRect.set(bubble.bounds)
+            val padX = (if (bubbleRect.width() < 80f * density) 7f else 5f) * density
+            val padY = (if (bubble.isFloatingOnArt) 4f else 3.5f) * density
+            bubbleRect.inset(-padX, -padY)
+            if (width > (minBoxSpan + edgePad * 2f)) {
+                bubbleRect.left = bubbleRect.left.coerceIn(
+                    minBoundX,
+                    (maxBoundX - minBoxSpan).coerceAtLeast(minBoundX)
+                )
+                bubbleRect.right = bubbleRect.right.coerceIn(
+                    bubbleRect.left + minBoxSpan,
+                    maxBoundX
+                )
+            }
+            if (height > (minBoxSpan + edgePad * 2f)) {
+                bubbleRect.top = bubbleRect.top.coerceIn(
+                    minBoundY,
+                    (maxBoundY - minBoxSpan).coerceAtLeast(minBoundY)
+                )
+                bubbleRect.bottom = bubbleRect.bottom.coerceIn(
+                    bubbleRect.top + minBoxSpan,
+                    maxBoundY
+                )
+            }
 
             if (bubble.isFloatingOnArt) {
                 // Ideia 5: Adaptive contrast translucent dark rounded pill over artwork
-                bubbleRect.inset(-11f, -8f)
-                val pillRadius = 20f
+                val pillRadius = 10f * density
 
                 shadowRect.set(bubbleRect)
                 shadowRect.offset(2f * density, 3f * density)
@@ -230,8 +323,7 @@ class OverlayMaskView(
                 )
             } else {
                 // Standard solid speech bubble or narration box
-                bubbleRect.inset(-8f, -6f)
-                val cornerRadius = if (bubble.isNarrationBox) 8f else 18f
+                val cornerRadius = (if (bubble.isNarrationBox) 4f else 9f) * density
 
                 fillPaint.color = bubble.backgroundColor
                 canvas.drawRoundRect(bubbleRect, cornerRadius, cornerRadius, fillPaint)
@@ -255,7 +347,13 @@ class OverlayMaskView(
 
             // Subtle violet dot on top-right corner if Stage 2 Mini-LLM refined this bubble
             if (bubble.isRevisedByLlm) {
-                canvas.drawCircle(bubbleRect.right - 8f, bubbleRect.top + 8f, 5f, revisedDotPaint)
+                val dotInset = 4.5f * density
+                canvas.drawCircle(
+                    bubbleRect.right - dotInset,
+                    bubbleRect.top + dotInset,
+                    2.5f * density,
+                    revisedDotPaint
+                )
             }
         }
 
@@ -264,18 +362,31 @@ class OverlayMaskView(
             drawPeekToolbar(canvas, activePeekBubble)
         }
 
-        // Compact floating mode/cache badge near top-center
+        canvas.restore()
+
+        // Compact floating mode/cache badge near top-center (drawn in view coords so it stays visible)
         if (statusBadgeText.isNotBlank()) {
             val textW = badgeTextPaint.measureText(statusBadgeText)
+            val fm = badgeTextPaint.fontMetrics
+            val textH = fm.descent - fm.ascent
+            val padH = 12f * density
+            val padV = 6f * density
+            val pillH = textH + padV * 2f
             val cx = width / 2f
-            val top = (height * 0.055f).coerceAtLeast(64f)
-            pillRect.set(cx - textW / 2f - 24f, top, cx + textW / 2f + 24f, top + 52f)
-            canvas.drawRoundRect(pillRect, 26f, 26f, badgeBgPaint)
-            canvas.drawText(statusBadgeText, cx - textW / 2f, top + 36f, badgeTextPaint)
+            val top = (height * 0.055f).coerceAtLeast(32f * density)
+            pillRect.set(cx - textW / 2f - padH, top, cx + textW / 2f + padH, top + pillH)
+            val badgeRadius = pillH / 2f
+            canvas.drawRoundRect(pillRect, badgeRadius, badgeRadius, badgeBgPaint)
+            val baselineY = pillRect.centerY() - (fm.descent + fm.ascent) / 2f
+            canvas.drawText(statusBadgeText, cx - textW / 2f, baselineY, badgeTextPaint)
         }
     }
 
     private fun computePeekToolbarRects(bubble: TextBubble) {
+        getLocationOnScreen(screenLocation)
+        val screenOriginX = screenLocation[0].toFloat()
+        val screenOriginY = screenLocation[1].toFloat()
+
         val padH = 8f * density
         val padV = 6f * density
         val gap = 6f * density
@@ -288,17 +399,19 @@ class OverlayMaskView(
         val barW = padH * 2f + speakW + copyW + closeW + gap * 2f
 
         val screenMargin = 10f * density
-        val maxLeft = (width - barW - screenMargin).coerceAtLeast(screenMargin)
-        val barLeft = (bubble.bounds.exactCenterX() - barW / 2f).coerceIn(screenMargin, maxLeft)
+        val minLeft = screenOriginX + screenMargin
+        val maxLeft = (screenOriginX + width - barW - screenMargin).coerceAtLeast(minLeft)
+        val barLeft = (bubble.bounds.exactCenterX() - barW / 2f).coerceIn(minLeft, maxLeft)
 
         val anchorGap = 10f * density
         val preferredTop = bubble.bounds.top - anchorGap - barH
-        val safeTop = 48f * density
+        val safeTop = screenOriginY + 48f * density
         val barTop = if (preferredTop >= safeTop) {
             preferredTop
         } else {
             val belowTop = bubble.bounds.bottom + anchorGap
-            belowTop.coerceAtMost((height - barH - 16f * density).coerceAtLeast(screenMargin))
+            val maxBottomTop = (screenOriginY + height - barH - 16f * density).coerceAtLeast(screenOriginY + screenMargin)
+            belowTop.coerceAtMost(maxBottomTop)
         }
 
         peekBarRect.set(barLeft, barTop, barLeft + barW, barTop + barH)
@@ -359,48 +472,127 @@ class OverlayMaskView(
         color: Int,
         isNarration: Boolean
     ) {
-        val availW = (rect.width() - 12f).toInt().coerceAtLeast(24)
-        val availH = (rect.height() - 8f).toInt().coerceAtLeast(18)
+        val availW = (rect.width() - 6f * density).toInt().coerceAtLeast((16f * density).toInt())
+        val availH = (rect.height() - 4f * density).toInt().coerceAtLeast((12f * density).toInt())
 
-        val cached = layoutCache[bubble.id]
+        val cacheKey = LayoutCacheKey(
+            bubbleId = bubble.id,
+            displayText = bubble.displayText,
+            left = bubble.bounds.left,
+            top = bubble.bounds.top,
+            right = bubble.bounds.right,
+            bottom = bubble.bounds.bottom,
+            textColor = color,
+            isNarration = isNarration
+        )
+
+        val cached = layoutCache[cacheKey]
         val layout = if (cached != null) {
             cached
         } else {
-            val text = bubble.displayText
-            val tp = TextPaint(textPaint).apply {
-                this.color = color
-                typeface = if (isNarration) italicTypeface else boldTypeface
-            }
-
-            var size = (availH * 0.42f).coerceIn(18f, 44f)
-            var built: StaticLayout
-            while (true) {
-                tp.textSize = size
-                built = StaticLayout.Builder
-                    .obtain(text, 0, text.length, tp, availW)
-                    .setAlignment(Layout.Alignment.ALIGN_CENTER)
-                    .setLineSpacing(0f, 0.96f)
-                    .setIncludePad(false)
-                    .build()
-                if (built.height <= availH || size <= 15f) break
-                size -= 2f
-            }
-            layoutCache[bubble.id] = built
+            val built = buildBestFitLayout(
+                text = bubble.displayText,
+                availW = availW,
+                availH = availH,
+                color = color,
+                isNarration = isNarration
+            )
+            layoutCache[cacheKey] = built
             built
         }
 
         canvas.save()
         val dx = rect.left + (rect.width() - availW) / 2f
-        val dy = rect.top + ((rect.height() - layout.height) / 2f).coerceAtLeast(4f)
+        val dy = rect.top + ((rect.height() - layout.height) / 2f).coerceAtLeast(1.5f * density)
         canvas.translate(dx, dy)
         layout.draw(canvas)
         canvas.restore()
     }
 
-    private fun findBubbleAt(x: Float, y: Float): TextBubble? {
+    /**
+     * Binary-searches font size across minTextSizePx..maxTextSizePx (max ~5 StaticLayout builds).
+     */
+    private fun buildBestFitLayout(
+        text: String,
+        availW: Int,
+        availH: Int,
+        color: Int,
+        isNarration: Boolean
+    ): StaticLayout {
+        val words = text.split(' ', '\n', '\r', '\t').filter { it.isNotEmpty() }
+        val tp = TextPaint(textPaint).apply {
+            this.color = color
+            typeface = if (isNarration) italicTypeface else boldTypeface
+        }
+
+        var lo = minTextSizePx
+        var hi = (availH * 0.44f).coerceIn(minTextSizePx, maxTextSizePx)
+
+        // Fast path: check upper bound first (many short/medium bubbles finish in 1 build)
+        tp.textSize = hi
+        if (allWordsFit(words, tp, availW.toFloat())) {
+            val topLayout = buildStaticLayout(text, tp, availW)
+            if (topLayout.height <= availH || hi <= lo + 0.5f) {
+                return topLayout
+            }
+        }
+
+        // Binary search (at most 4 iterations -> total <= 5 StaticLayout builds)
+        var bestLayout: StaticLayout? = null
+        var bestSize = lo
+        val precision = 0.6f * scaledDensity
+        var iter = 0
+        while (iter < 4 && (hi - lo) > precision) {
+            val mid = (lo + hi) * 0.5f
+            tp.textSize = mid
+            if (allWordsFit(words, tp, availW.toFloat())) {
+                val candidate = buildStaticLayout(text, tp, availW)
+                if (candidate.height <= availH) {
+                    bestLayout = candidate
+                    bestSize = mid
+                    lo = mid
+                } else {
+                    hi = mid
+                }
+            } else {
+                hi = mid
+            }
+            iter++
+        }
+
+        return if (bestLayout != null) {
+            // Restore exact textSize used when bestLayout was measured (StaticLayout holds tp ref)
+            tp.textSize = bestSize
+            bestLayout
+        } else {
+            tp.textSize = lo
+            buildStaticLayout(text, tp, availW)
+        }
+    }
+
+    private fun allWordsFit(words: List<String>, tp: TextPaint, maxWidth: Float): Boolean {
+        for (i in words.indices) {
+            if (tp.measureText(words[i]) > maxWidth) return false
+        }
+        return true
+    }
+
+    private fun buildStaticLayout(text: String, tp: TextPaint, availW: Int): StaticLayout {
+        return StaticLayout.Builder
+            .obtain(text, 0, text.length, tp, availW)
+            .setAlignment(Layout.Alignment.ALIGN_CENTER)
+            .setLineSpacing(0f, 0.96f)
+            .setIncludePad(false)
+            .setHyphenationFrequency(Layout.HYPHENATION_FREQUENCY_NONE)
+            .setBreakStrategy(Layout.BREAK_STRATEGY_BALANCED)
+            .build()
+    }
+
+    private fun findBubbleAt(screenX: Float, screenY: Float): TextBubble? {
+        val hitPad = 6f * density
         return bubbles.firstOrNull { b ->
-            x >= b.bounds.left - 12 && x <= b.bounds.right + 12 &&
-                y >= b.bounds.top - 12 && y <= b.bounds.bottom + 12
+            screenX >= b.bounds.left - hitPad && screenX <= b.bounds.right + hitPad &&
+                screenY >= b.bounds.top - hitPad && screenY <= b.bounds.bottom + hitPad
         }
     }
 
@@ -411,22 +603,42 @@ class OverlayMaskView(
 
     @SuppressLint("ClickableViewAccessibility")
     override fun onTouchEvent(event: MotionEvent): Boolean {
+        getLocationOnScreen(screenLocation)
+        val touchX = event.x + screenLocation[0]
+        val touchY = event.y + screenLocation[1]
+
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
-                downX = event.x
-                downY = event.y
+                downX = touchX
+                downY = touchY
                 justEnteredPeek = false
-                if (peekingBubbleId == null) {
+
+                val peeking = findPeekingBubble()
+                if (peeking != null) {
+                    computePeekToolbarRects(peeking)
+                    downInsidePeekBar = peekBarRect.contains(touchX, touchY)
+                } else {
+                    downInsidePeekBar = false
                     postDelayed(longPressRunnable, LONG_PRESS_PEEK_MS)
                 }
                 return true
             }
 
             MotionEvent.ACTION_MOVE -> {
-                val dx = abs(event.x - downX)
-                val dy = abs(event.y - downY)
+                val dx = abs(touchX - downX)
+                val dy = abs(touchY - downY)
+
+                // Protect taps on Ouvir/Copiar/X from small finger jitter inside peekBarRect
+                if (downInsidePeekBar) {
+                    if (peekBarRect.contains(touchX, touchY) || (dx <= touchSlop * 2f && dy <= touchSlop * 2f)) {
+                        return true
+                    }
+                    // Finger dragged well outside the peek toolbar -> treat as cancel of button press, not dismiss
+                    return true
+                }
+
                 if (!justEnteredPeek && (dy > touchSlop || dx > touchSlop)) {
-                    // User scrolled/moved up or down -> immediately clear translation overlay!
+                    // User scrolled/moved up or down -> immediately clear translation overlay
                     removeCallbacks(longPressRunnable)
                     peekingBubbleId = null
                     lastTapBubbleId = null
@@ -437,38 +649,43 @@ class OverlayMaskView(
 
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                 removeCallbacks(longPressRunnable)
+                val startedOnPeekBar = downInsidePeekBar
+                downInsidePeekBar = false
+
                 if (event.actionMasked == MotionEvent.ACTION_CANCEL) {
                     justEnteredPeek = false
                     return true
                 }
 
-                // If we just triggered long-press peek on this gesture, keep peek & toolbar visible!
+                // If we just triggered long-press peek on this gesture, keep peek & toolbar visible
                 if (justEnteredPeek) {
                     justEnteredPeek = false
                     return true
                 }
 
-                val dist = hypot((event.x - downX).toDouble(), (event.y - downY).toDouble())
-                if (dist > touchSlop) return true
+                val dist = hypot((touchX - downX).toDouble(), (touchY - downY).toDouble())
+                val allowedTapSlop = if (startedOnPeekBar) touchSlop * 2.5 else touchSlop.toDouble()
+                if (dist > allowedTapSlop) return true
 
                 // Handle taps while a bubble is in peek mode (Ideia 7 toolbar)
                 val peeking = findPeekingBubble()
                 if (peeking != null) {
                     computePeekToolbarRects(peeking)
-                    val tapX = event.x
-                    val tapY = event.y
                     when {
-                        speakBtnRect.contains(tapX, tapY) -> {
+                        speakBtnRect.contains(touchX, touchY) -> {
                             onSpeakOriginal(peeking)
                         }
-                        copyBtnRect.contains(tapX, tapY) -> {
+                        copyBtnRect.contains(touchX, touchY) -> {
                             onCopyOriginal(peeking)
                             peekingBubbleId = null
                             invalidate()
                         }
-                        closeBtnRect.contains(tapX, tapY) -> {
+                        closeBtnRect.contains(touchX, touchY) -> {
                             peekingBubbleId = null
                             invalidate()
+                        }
+                        startedOnPeekBar && peekBarRect.contains(touchX, touchY) -> {
+                            // Tapped on toolbar padding between buttons -> keep peek toolbar open
                         }
                         else -> {
                             // Tapping outside toolbar closes peek mode cleanly
@@ -479,7 +696,7 @@ class OverlayMaskView(
                     return true
                 }
 
-                val tapped = findBubbleAt(event.x, event.y)
+                val tapped = findBubbleAt(touchX, touchY)
                 if (tapped == null) {
                     lastTapBubbleId = null
                     onDismissRequested()

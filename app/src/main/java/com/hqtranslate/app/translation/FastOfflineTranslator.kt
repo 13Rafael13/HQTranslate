@@ -13,7 +13,12 @@ import com.hqtranslate.app.core.SourceLanguageMode
 import com.hqtranslate.app.data.GlossaryEntry
 import com.hqtranslate.app.data.PhraseCacheRepository
 import kotlinx.coroutines.tasks.await
-import java.util.concurrent.ConcurrentHashMap
+import java.util.Locale
+
+data class TranslationOutcome(
+    val text: String,
+    val translatedOk: Boolean
+)
 
 /**
  * Stage 1: Fast offline neural translator (Google ML Kit Translate EN/ES/JA/KO -> PT).
@@ -23,14 +28,14 @@ import java.util.concurrent.ConcurrentHashMap
  */
 class FastOfflineTranslator {
 
-    private val translators = ConcurrentHashMap<String, Translator>()
+    private val translators = HashMap<String, Translator>()
 
     @Volatile
     private var languageIdentifier: LanguageIdentifier? = null
     private val langIdLock = Any()
 
     private fun normalizeLangCode(code: String?): String {
-        val clean = code?.trim()?.lowercase()?.substringBefore('-') ?: "en"
+        val clean = code?.trim()?.lowercase(Locale.ROOT)?.substringBefore('-') ?: "en"
         return when (clean) {
             "en", "es", "ja", "ko" -> clean
             else -> "en"
@@ -46,9 +51,10 @@ class FastOfflineTranslator {
         }
     }
 
+    @Synchronized
     private fun getOrCreateTranslator(sourceLangCode: String = "en"): Translator {
         val lang = normalizeLangCode(sourceLangCode)
-        return translators.computeIfAbsent(lang) {
+        return translators.getOrPut(lang) {
             Translation.getClient(
                 TranslatorOptions.Builder()
                     .setSourceLanguage(toTranslateLanguage(lang))
@@ -99,7 +105,7 @@ class FastOfflineTranslator {
         if (identified.isNullOrBlank() || identified == LanguageIdentifier.UNDETERMINED_LANGUAGE_TAG) {
             return "en"
         }
-        return when (identified.lowercase().substringBefore('-')) {
+        return when (identified.lowercase(Locale.ROOT).substringBefore('-')) {
             "es" -> "es"
             "ja" -> "ja"
             "ko" -> "ko"
@@ -134,36 +140,61 @@ class FastOfflineTranslator {
         }
     }
 
+    suspend fun translateWithStatus(
+        text: String,
+        glossary: List<GlossaryEntry>,
+        sourceLangCode: String = "en",
+        phraseCache: PhraseCacheRepository? = null
+    ): TranslationOutcome {
+        if (text.isBlank()) return TranslationOutcome("", translatedOk = true)
+        val lang = normalizeLangCode(sourceLangCode)
+
+        // Protect glossary terms FIRST so newly added terms always override phrase cache
+        // and keep exact casing during ALL CAPS normalization.
+        val (protectedInput, tokenMap) = protectGlossaryTerms(text, glossary)
+        val hasGlossaryMatch = tokenMap.isNotEmpty()
+
+        // Ideia 3: 0 ms persistent phrase cache hit (only when no active glossary entry matches)
+        if (!hasGlossaryMatch) {
+            phraseCache?.get(lang, text)?.let { cached ->
+                return TranslationOutcome(text = cached, translatedOk = true)
+            }
+        }
+
+        val normalizedInput = normalizeComicCaseForTranslation(protectedInput)
+        var succeeded = false
+        val rawTranslated = runCatching {
+            getOrCreateTranslator(lang).translate(normalizedInput).await().also {
+                succeeded = true
+            }
+        }.getOrElse {
+            text
+        }
+        val restored = if (succeeded) {
+            restoreGlossaryTerms(rawTranslated, tokenMap)
+        } else {
+            text
+        }
+
+        // Only cache clean translations where comic-specific glossary didn't override terms
+        if (succeeded && !hasGlossaryMatch && restored.isNotBlank()) {
+            phraseCache?.put(lang, text, restored)
+        }
+        return TranslationOutcome(text = restored, translatedOk = succeeded)
+    }
+
     suspend fun translate(
         text: String,
         glossary: List<GlossaryEntry>,
         sourceLangCode: String = "en",
         phraseCache: PhraseCacheRepository? = null
     ): String {
-        if (text.isBlank()) return ""
-        val lang = normalizeLangCode(sourceLangCode)
-
-        // Ideia 3: 0 ms persistent phrase cache hit
-        phraseCache?.get(lang, text)?.let { cached ->
-            return cached
-        }
-
-        val (protectedInput, tokenMap) = protectGlossaryTerms(text, glossary)
-        var succeeded = false
-        val rawTranslated = runCatching {
-            getOrCreateTranslator(lang).translate(protectedInput).await().also {
-                succeeded = true
-            }
-        }.getOrElse {
-            text
-        }
-        val restored = restoreGlossaryTerms(rawTranslated, tokenMap)
-
-        // Only cache clean translations where comic-specific glossary didn't override terms
-        if (succeeded && tokenMap.isEmpty() && restored.isNotBlank()) {
-            phraseCache?.put(lang, text, restored)
-        }
-        return restored
+        return translateWithStatus(
+            text = text,
+            glossary = glossary,
+            sourceLangCode = sourceLangCode,
+            phraseCache = phraseCache
+        ).text
     }
 
     /**
@@ -182,7 +213,14 @@ class FastOfflineTranslator {
             .sortedByDescending { it.originalTerm.length }
 
         sorted.forEachIndexed { idx, entry ->
-            val regex = Regex("\\b${Regex.escape(entry.originalTerm)}\\b", RegexOption.IGNORE_CASE)
+            val term = entry.originalTerm
+            val hasNonAscii = term.any { it.code >= 128 }
+            val pattern = if (hasNonAscii) {
+                Regex.escape(term)
+            } else {
+                "\\b${Regex.escape(term)}\\b"
+            }
+            val regex = Regex(pattern, RegexOption.IGNORE_CASE)
             if (regex.containsMatchIn(working)) {
                 val placeholder = "HQTERM${idx}X"
                 working = regex.replace(working, placeholder)
@@ -195,11 +233,18 @@ class FastOfflineTranslator {
     internal fun restoreGlossaryTerms(text: String, tokenMap: Map<String, String>): String {
         var result = text
         for ((placeholder, target) in tokenMap) {
-            result = result.replace(placeholder, target, ignoreCase = true)
+            val idx = PLACEHOLDER_INDEX_REGEX.matchEntire(placeholder)?.groupValues?.get(1)
+            result = if (idx != null) {
+                val tolerantRegex = Regex("HQ\\s*TERM\\s*${idx}\\s*X", RegexOption.IGNORE_CASE)
+                tolerantRegex.replace(result, Regex.escapeReplacement(target))
+            } else {
+                result.replace(placeholder, target, ignoreCase = true)
+            }
         }
         return result
     }
 
+    @Synchronized
     fun release() {
         val snapshot = translators.values.toList()
         translators.clear()
@@ -209,6 +254,70 @@ class FastOfflineTranslator {
         synchronized(langIdLock) {
             runCatching { languageIdentifier?.close() }
             languageIdentifier = null
+        }
+    }
+
+    companion object {
+        private val PLACEHOLDER_REGEX = Regex("HQTERM\\d+X")
+        private val PLACEHOLDER_INDEX_REGEX = Regex("HQTERM(\\d+)X", RegexOption.IGNORE_CASE)
+        private val ENGLISH_PRONOUN_I_REGEX = Regex(
+            "(?<![\\p{L}\\p{N}_'’])i(?:(?=['’](?:m|ve|ll|d)(?![\\p{L}\\p{N}_]))|(?![\\p{L}\\p{N}_'’]))"
+        )
+
+        /**
+         * Normalizes classic ALL CAPS comic-book lettering into natural sentence case
+         * before ML Kit translation while preserving standalone "I", English I-contractions,
+         * and glossary placeholder tokens (HQTERM<idx>X).
+         */
+        internal fun normalizeComicCaseForTranslation(text: String): String {
+            if (text.isBlank()) return text
+
+            val withoutPlaceholders = PLACEHOLDER_REGEX.replace(text, "")
+            var latinLetters = 0
+            var uppercaseLatin = 0
+            for (ch in withoutPlaceholders) {
+                if (ch.isLetter() && Character.UnicodeScript.of(ch.code) == Character.UnicodeScript.LATIN) {
+                    latinLetters++
+                    if (ch.isUpperCase()) {
+                        uppercaseLatin++
+                    }
+                }
+            }
+            if (latinLetters < 4 || uppercaseLatin * 4 < latinLetters * 3) {
+                return text
+            }
+
+            // Single pass: preserve placeholder spans verbatim while converting other text to sentence case
+            val placeholderSpans = PLACEHOLDER_REGEX.findAll(text).map { it.range }.toList()
+            val sentenceCased = StringBuilder(text.length)
+            var capitalizeNext = true
+            var spanIdx = 0
+            var i = 0
+            while (i < text.length) {
+                if (spanIdx < placeholderSpans.size && i == placeholderSpans[spanIdx].first) {
+                    val span = placeholderSpans[spanIdx]
+                    sentenceCased.append(text, span.first, span.last + 1)
+                    capitalizeNext = false
+                    i = span.last + 1
+                    spanIdx++
+                    continue
+                }
+                val ch = text[i]
+                if (capitalizeNext && ch.isLetter()) {
+                    sentenceCased.append(ch.uppercaseChar())
+                    capitalizeNext = false
+                } else if (ch.isLetter()) {
+                    sentenceCased.append(ch.lowercaseChar())
+                } else {
+                    sentenceCased.append(ch)
+                    if (ch == '.' || ch == '!' || ch == '?' || ch == '\n') {
+                        capitalizeNext = true
+                    }
+                }
+                i++
+            }
+
+            return ENGLISH_PRONOUN_I_REGEX.replace(sentenceCased.toString(), "I")
         }
     }
 }

@@ -17,22 +17,34 @@ import com.hqtranslate.app.translation.MiniLlmRevisor
  */
 class HQTranslateApp : Application() {
 
+    private val ocrEngineLazy = lazy { ComicOcrEngine() }
+    private val fastTranslatorLazy = lazy { FastOfflineTranslator() }
+
     val preferences: AppPreferences by lazy { AppPreferences(this) }
     val glossaryRepository: GlossaryRepository by lazy { GlossaryRepository(this) }
     val phraseCache: PhraseCacheRepository by lazy { PhraseCacheRepository(this) }
     val readerProfiles: ReaderProfileRepository by lazy { ReaderProfileRepository(this) }
     val contextMemory: ContextMemory by lazy { ContextMemory() }
-    val ocrEngine: ComicOcrEngine by lazy { ComicOcrEngine() }
-    val fastTranslator: FastOfflineTranslator by lazy { FastOfflineTranslator() }
+    val ocrEngine: ComicOcrEngine by ocrEngineLazy
+    val fastTranslator: FastOfflineTranslator by fastTranslatorLazy
     val miniLlmRevisor: MiniLlmRevisor by lazy { MiniLlmRevisor() }
+
+    @Volatile
+    var onExtraIdleCleanup: (() -> Unit)? = null
+
     val ramManager: RamManager by lazy {
         RamManager(
             context = this,
             revisor = miniLlmRevisor,
             contextMemory = contextMemory,
             onReleaseHeavyModules = {
-                ocrEngine.release()
-                fastTranslator.release()
+                if (ocrEngineLazy.isInitialized()) {
+                    ocrEngine.release()
+                }
+                if (fastTranslatorLazy.isInitialized()) {
+                    fastTranslator.release()
+                }
+                runCatching { onExtraIdleCleanup?.invoke() }
             }
         )
     }

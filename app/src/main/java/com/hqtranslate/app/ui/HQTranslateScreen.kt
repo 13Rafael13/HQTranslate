@@ -18,15 +18,9 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
-import androidx.compose.material.icons.filled.Apps
-import androidx.compose.material.icons.filled.Book
 import androidx.compose.material.icons.filled.Delete
-import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.Home
-import androidx.compose.material.icons.filled.Memory
 import androidx.compose.material.icons.filled.PlayArrow
-import androidx.compose.material.icons.filled.Stop
-import androidx.compose.material.icons.filled.Translate
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
@@ -62,9 +56,11 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.hqtranslate.app.HQTranslateApp
+import com.hqtranslate.app.R
 import com.hqtranslate.app.core.DetectedComicMode
 import com.hqtranslate.app.core.ReadingModePreference
 import com.hqtranslate.app.core.ScanZone
@@ -128,13 +124,23 @@ fun HQTranslateAppUi(
                     NavigationBarItem(
                         selected = selectedTab == 1,
                         onClick = { selectedTab = 1 },
-                        icon = { Icon(Icons.Default.Book, contentDescription = null) },
+                        icon = {
+                            Icon(
+                                painter = painterResource(R.drawable.ic_hq_book),
+                                contentDescription = null
+                            )
+                        },
                         label = { Text("Glossário") }
                     )
                     NavigationBarItem(
                         selected = selectedTab == 2,
                         onClick = { selectedTab = 2 },
-                        icon = { Icon(Icons.Default.History, contentDescription = null) },
+                        icon = {
+                            Icon(
+                                painter = painterResource(R.drawable.ic_hq_history),
+                                contentDescription = null
+                            )
+                        },
                         label = { Text("Memória") }
                     )
                 }
@@ -255,10 +261,17 @@ private fun DashboardTab(
                             containerColor = if (isRunning) Color(0xFFD94A4A) else MaterialTheme.colorScheme.primary
                         )
                     ) {
-                        Icon(
-                            if (isRunning) Icons.Default.Stop else Icons.Default.PlayArrow,
-                            contentDescription = null
-                        )
+                        if (isRunning) {
+                            Icon(
+                                painter = painterResource(R.drawable.ic_hq_stop),
+                                contentDescription = null
+                            )
+                        } else {
+                            Icon(
+                                imageVector = Icons.Default.PlayArrow,
+                                contentDescription = null
+                            )
+                        }
                         Spacer(Modifier.width(8.dp))
                         Text(if (isRunning) "Parar Botão Lateral" else "Ativar Botão Lateral")
                     }
@@ -284,6 +297,17 @@ private fun DashboardTab(
                         checked = settings.enableTargetLupa,
                         onCheckedChange = { enabled ->
                             app.preferences.update { it.copy(enableTargetLupa = enabled) }
+                        }
+                    )
+
+                    Spacer(Modifier.height(10.dp))
+
+                    SettingToggleRow(
+                        title = "Modo Leitura Livre (1 arraste)",
+                        subtitle = "Permite rolar a HQ direto com a tradução na tela (toque no botão lateral para esconder).",
+                        checked = settings.passThroughOverlay,
+                        onCheckedChange = { enabled ->
+                            app.preferences.update { it.copy(passThroughOverlay = enabled) }
                         }
                     )
 
@@ -321,7 +345,7 @@ private fun DashboardTab(
                 Column(modifier = Modifier.padding(16.dp)) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Icon(
-                            Icons.Default.Translate,
+                            painter = painterResource(R.drawable.ic_hq_translate),
                             contentDescription = null,
                             tint = MaterialTheme.colorScheme.primary
                         )
@@ -593,7 +617,7 @@ private fun DashboardTab(
                 Column(modifier = Modifier.padding(16.dp)) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Icon(
-                            Icons.Default.Apps,
+                            painter = painterResource(R.drawable.ic_hq_apps),
                             contentDescription = null,
                             tint = MaterialTheme.colorScheme.primary
                         )
@@ -681,7 +705,7 @@ private fun DashboardTab(
                 Column(modifier = Modifier.padding(16.dp)) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Icon(
-                            Icons.Default.Memory,
+                            painter = painterResource(R.drawable.ic_hq_memory),
                             contentDescription = null,
                             tint = MaterialTheme.colorScheme.secondary
                         )

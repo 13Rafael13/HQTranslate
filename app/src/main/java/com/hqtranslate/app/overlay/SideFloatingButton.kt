@@ -11,12 +11,13 @@ import android.view.MotionEvent
 import android.view.View
 import android.view.ViewConfiguration
 import kotlin.math.abs
+import kotlin.math.roundToInt
 
 /**
  * Compact edge-docked floating side button ("botão do lado").
- * - Single tap: Translate current screen (or instantly restore from dHash cache if screen didn't change)
+ * - Single tap: Translate current screen, cancel an in-progress scan, or toggle the overlay mask
  * - Drag along edge: Move up/down to stay out of the way of comic panels
- * - Drag into screen interior (Ideia 2 - Lupa/Alvo): Turns into a crosshair target ("◎") and releasing
+ * - Drag into screen interior (Ideia 2 - Lupa/Alvo): Turns into a crosshair target and releasing
  *   translates ONLY the bubble underneath the button, then snaps back to the nearest edge
  * - Idle fade & tuck (Ideia 1): Smoothly fades to semi-transparent and scales down after 3s of inactivity
  * - Long press: Cycle active scan zone (Full / Top Half / Bottom Half / Center)
@@ -66,17 +67,21 @@ class SideFloatingButton(
 
     var targetLupaEnabled: Boolean = true
 
+    val isCurrentlyDragging: Boolean
+        get() = isDragging
+
+    private val density = resources.displayMetrics.density
     private val touchSlop = ViewConfiguration.get(context).scaledTouchSlop
     private var initialRawX = 0f
     private var initialRawY = 0f
-    private var lastRawX = 0f
-    private var lastRawY = 0f
+    private var appliedDragX = 0
+    private var appliedDragY = 0
     private var isDragging = false
     private var isInTargetZone = false
     private var longPressTriggered = false
 
     private val longPressRunnable = Runnable {
-        if (!isDragging) {
+        if (!isDragging && !isBusy) {
             longPressTriggered = true
             onLongPressMenu()
         }
@@ -103,13 +108,13 @@ class SideFloatingButton(
     private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.argb(180, 255, 255, 255)
         style = Paint.Style.STROKE
-        strokeWidth = 3f
+        strokeWidth = 1.5f * density
     }
 
     private val targetRingPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.argb(230, 34, 211, 238) // crisp cyan
         style = Paint.Style.STROKE
-        strokeWidth = 4f
+        strokeWidth = 2f * density
     }
 
     private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -151,12 +156,15 @@ class SideFloatingButton(
         removeCallbacks(idleFadeRunnable)
         removeCallbacks(longPressRunnable)
         animate().cancel()
+        isDragging = false
+        isInTargetZone = false
         super.onDetachedFromWindow()
     }
 
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
-        drawRect.set(4f, 4f, width - 4f, height - 4f)
+        val inset = 2f * density
+        drawRect.set(inset, inset, width - inset, height - inset)
         val radius = width / 2f
 
         if (isInTargetZone && targetLupaEnabled) {
@@ -205,12 +213,14 @@ class SideFloatingButton(
                 wakeUpAndCancelIdleFade()
                 initialRawX = event.rawX
                 initialRawY = event.rawY
-                lastRawX = event.rawX
-                lastRawY = event.rawY
+                appliedDragX = 0
+                appliedDragY = 0
                 isDragging = false
                 isInTargetZone = false
                 longPressTriggered = false
-                postDelayed(longPressRunnable, LONG_PRESS_MS)
+                if (!isBusy) {
+                    postDelayed(longPressRunnable, LONG_PRESS_MS)
+                }
                 return true
             }
 
@@ -222,11 +232,16 @@ class SideFloatingButton(
                     removeCallbacks(longPressRunnable)
                 }
                 if (isDragging) {
-                    val dx = (event.rawX - lastRawX).toInt()
-                    val dy = (event.rawY - lastRawY).toInt()
-                    lastRawX = event.rawX
-                    lastRawY = event.rawY
-                    onDragged(dx, dy)
+                    // Cumulative offset from initialRawX/Y eliminates fractional toInt() drift
+                    val cumulativeX = (event.rawX - initialRawX).roundToInt()
+                    val cumulativeY = (event.rawY - initialRawY).roundToInt()
+                    val dx = cumulativeX - appliedDragX
+                    val dy = cumulativeY - appliedDragY
+                    if (dx != 0 || dy != 0) {
+                        appliedDragX = cumulativeX
+                        appliedDragY = cumulativeY
+                        onDragged(dx, dy)
+                    }
 
                     val nowInTarget = isInteriorTargetZone(event.rawX)
                     if (nowInTarget != isInTargetZone) {
@@ -246,6 +261,8 @@ class SideFloatingButton(
                 val dropY = event.rawY
 
                 isDragging = false
+                appliedDragX = 0
+                appliedDragY = 0
                 if (isInTargetZone) {
                     isInTargetZone = false
                     invalidate()
@@ -260,6 +277,7 @@ class SideFloatingButton(
                         onDragFinished()
                     }
                     !longPressTriggered && event.actionMasked == MotionEvent.ACTION_UP -> {
+                        // Tap stays active even while isBusy == true so tapping cancels an active scan
                         onTapTranslate()
                     }
                 }

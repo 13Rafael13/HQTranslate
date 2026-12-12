@@ -18,6 +18,13 @@
     <!-- Only needed to download offline translation / mini-LLM models on first setup -->
     <uses-permission android:name="android.permission.INTERNET" />
 
+    <!-- Android 11-15 package visibility for Text-to-Speech engine discovery -->
+    <queries>
+        <intent>
+            <action android:name="android.intent.action.TTS_SERVICE" />
+        </intent>
+    </queries>
+
     <application
         android:name=".HQTranslateApp"
         android:allowBackup="true"
@@ -36,6 +43,7 @@
         <activity
             android:name=".MainActivity"
             android:exported="true"
+            android:launchMode="singleTop"
             android:theme="@style/Theme.HQTranslate">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />

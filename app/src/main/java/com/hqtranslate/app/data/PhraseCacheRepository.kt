@@ -18,6 +18,7 @@ class PhraseCacheRepository(context: Context) {
 
     // accessOrder = true moves accessed entries to the tail (most recently used)
     private val cache = LinkedHashMap<String, String>(MAX_ENTRIES + 1, 0.75f, true)
+    private var dirty = false
 
     private val _entryCount = MutableStateFlow(0)
     val entryCount: StateFlow<Int> = _entryCount.asStateFlow()
@@ -37,7 +38,12 @@ class PhraseCacheRepository(context: Context) {
         }
     }
 
-    fun put(sourceLangCode: String, originalText: String, translatedText: String) {
+    fun put(
+        sourceLangCode: String,
+        originalText: String,
+        translatedText: String,
+        flushNow: Boolean = false
+    ) {
         if (originalText.isBlank() || translatedText.isBlank()) return
         val key = normalizeKey(sourceLangCode, originalText)
         val cleanTranslation = translatedText.trim()
@@ -48,7 +54,19 @@ class PhraseCacheRepository(context: Context) {
                 cache.remove(eldestKey)
             }
             _entryCount.value = cache.size
+            dirty = true
+            if (flushNow) {
+                persistLocked()
+                dirty = false
+            }
+        }
+    }
+
+    fun flush() {
+        synchronized(lock) {
+            if (!dirty) return
             persistLocked()
+            dirty = false
         }
     }
 
@@ -56,6 +74,7 @@ class PhraseCacheRepository(context: Context) {
         synchronized(lock) {
             cache.clear()
             _entryCount.value = 0
+            dirty = false
             prefs.edit().remove(KEY_CACHE_JSON).apply()
         }
     }

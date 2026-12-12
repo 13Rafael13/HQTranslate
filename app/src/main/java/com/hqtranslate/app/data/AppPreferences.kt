@@ -21,7 +21,8 @@ data class UserSettings(
     val enablePhraseCache: Boolean = true,
     val grayscaleOcr: Boolean = true,
     val sourceLanguageMode: SourceLanguageMode = SourceLanguageMode.AUTO,
-    val enableAutoReaderProfile: Boolean = true
+    val enableAutoReaderProfile: Boolean = true,
+    val passThroughOverlay: Boolean = false
 )
 
 class AppPreferences(context: Context) {
@@ -54,7 +55,8 @@ class AppPreferences(context: Context) {
             enablePhraseCache = prefs.getBoolean(KEY_ENABLE_PHRASE_CACHE, true),
             grayscaleOcr = prefs.getBoolean(KEY_GRAYSCALE_OCR, true),
             sourceLanguageMode = langMode,
-            enableAutoReaderProfile = prefs.getBoolean(KEY_ENABLE_AUTO_READER_PROFILE, true)
+            enableAutoReaderProfile = prefs.getBoolean(KEY_ENABLE_AUTO_READER_PROFILE, true),
+            passThroughOverlay = prefs.getBoolean(KEY_PASS_THROUGH_OVERLAY, false)
         )
     }
 
@@ -75,6 +77,7 @@ class AppPreferences(context: Context) {
             .putBoolean(KEY_GRAYSCALE_OCR, next.grayscaleOcr)
             .putString(KEY_SOURCE_LANG_MODE, next.sourceLanguageMode.name)
             .putBoolean(KEY_ENABLE_AUTO_READER_PROFILE, next.enableAutoReaderProfile)
+            .putBoolean(KEY_PASS_THROUGH_OVERLAY, next.passThroughOverlay)
             .apply()
     }
 
@@ -92,5 +95,6 @@ class AppPreferences(context: Context) {
         private const val KEY_GRAYSCALE_OCR = "grayscale_ocr"
         private const val KEY_SOURCE_LANG_MODE = "source_language_mode"
         private const val KEY_ENABLE_AUTO_READER_PROFILE = "enable_auto_reader_profile"
+        private const val KEY_PASS_THROUGH_OVERLAY = "pass_through_overlay"
     }
 }

@@ -38,45 +38,112 @@ class RamManager(
     private val onReleaseHeavyModules: () -> Unit = {}
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    private val stateLock = Any()
     private var idleJob: Job? = null
+    private var activeScanCount: Int = 0
+    private var pendingTrimUnload: Boolean = false
 
     private val _telemetry = MutableStateFlow(snapshot())
     val telemetry: StateFlow<RamTelemetry> = _telemetry.asStateFlow()
 
+    @Volatile
     private var lastActivityMs: Long = System.currentTimeMillis()
+
+    fun beginActiveScan() {
+        synchronized(stateLock) {
+            activeScanCount++
+            idleJob?.cancel()
+            idleJob = null
+        }
+        lastActivityMs = System.currentTimeMillis()
+        refreshTelemetry()
+    }
+
+    fun endActiveScan(autoUnloadMinutes: Int) {
+        lastActivityMs = System.currentTimeMillis()
+        var shouldUnloadNow = false
+        synchronized(stateLock) {
+            activeScanCount = (activeScanCount - 1).coerceAtLeast(0)
+            if (activeScanCount == 0) {
+                if (pendingTrimUnload) {
+                    pendingTrimUnload = false
+                    idleJob?.cancel()
+                    idleJob = null
+                    shouldUnloadNow = true
+                } else {
+                    scheduleIdleUnloadLocked(autoUnloadMinutes)
+                }
+            }
+        }
+        if (shouldUnloadNow) {
+            performUnload(trimCache = true)
+        } else {
+            refreshTelemetry()
+        }
+    }
 
     fun recordActivity(autoUnloadMinutes: Int) {
         lastActivityMs = System.currentTimeMillis()
+        synchronized(stateLock) {
+            if (activeScanCount == 0) {
+                scheduleIdleUnloadLocked(autoUnloadMinutes)
+            }
+        }
         refreshTelemetry()
-        scheduleIdleUnload(autoUnloadMinutes)
     }
 
-    private fun scheduleIdleUnload(minutes: Int) {
+    private fun scheduleIdleUnloadLocked(minutes: Int) {
         idleJob?.cancel()
         val delayMs = minutes.coerceIn(1, 15) * 60_000L
         idleJob = scope.launch {
             delay(delayMs)
-            revisor.unloadModel()
-            onReleaseHeavyModules()
-            refreshTelemetry()
+            val canUnload = synchronized(stateLock) { activeScanCount == 0 }
+            if (canUnload) {
+                performUnload(trimCache = false)
+            }
         }
     }
 
-    @Suppress("DEPRECATION")
     fun onTrimMemory(level: Int) {
-        if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) {
-            revisor.unloadModel()
-            onReleaseHeavyModules()
-            contextMemory.trimCacheForLowMemory()
-            refreshTelemetry()
+        if (!shouldTrimForLevel(level)) return
+        val defer = synchronized(stateLock) {
+            if (activeScanCount > 0) {
+                pendingTrimUnload = true
+                true
+            } else {
+                idleJob?.cancel()
+                idleJob = null
+                false
+            }
+        }
+        if (!defer) {
+            performUnload(trimCache = true)
         }
     }
 
     fun forceUnloadNow() {
-        idleJob?.cancel()
+        val defer = synchronized(stateLock) {
+            idleJob?.cancel()
+            idleJob = null
+            if (activeScanCount > 0) {
+                pendingTrimUnload = true
+                true
+            } else {
+                pendingTrimUnload = false
+                false
+            }
+        }
+        if (!defer) {
+            performUnload(trimCache = true)
+        }
+    }
+
+    private fun performUnload(trimCache: Boolean) {
         revisor.unloadModel()
         onReleaseHeavyModules()
-        contextMemory.trimCacheForLowMemory()
+        if (trimCache) {
+            contextMemory.trimCacheForLowMemory()
+        }
         refreshTelemetry()
     }
 
@@ -95,5 +162,13 @@ class RamManager(
             llmStatus = revisor.status,
             lastActivityMs = lastActivityMs
         )
+    }
+
+    companion object {
+        @Suppress("DEPRECATION")
+        internal fun shouldTrimForLevel(level: Int): Boolean {
+            return level != ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN &&
+                level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW
+        }
     }
 }

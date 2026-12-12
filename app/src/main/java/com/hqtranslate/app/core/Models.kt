@@ -58,5 +58,7 @@ data class ScreenTranslationResult(
     val comicMode: DetectedComicMode,
     val bubbles: List<TextBubble>,
     val scanZone: ScanZone = ScanZone.FULL,
-    val timestampMs: Long = System.currentTimeMillis()
+    val timestampMs: Long = System.currentTimeMillis(),
+    val sourceLanguageMode: SourceLanguageMode = SourceLanguageMode.AUTO,
+    val activeComicTitle: String = "Geral"
 )

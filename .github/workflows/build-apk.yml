@@ -27,15 +27,12 @@ jobs:
       - name: Make gradlew executable
         run: chmod +x ./gradlew
 
-      - name: Run unit tests
-        run: ./gradlew testDebugUnitTest
+      - name: Run unit tests and build Release APK
+        run: ./gradlew testDebugUnitTest assembleRelease
 
-      - name: Build Debug APK
-        run: ./gradlew assembleDebug
-
-      - name: Upload HQTranslate Debug APK
+      - name: Upload HQTranslate APK
         uses: actions/upload-artifact@v4
         with:
-          name: HQTranslate-debug-apk
-          path: app/build/outputs/apk/debug/app-debug.apk
+          name: HQTranslate-apk
+          path: app/build/outputs/apk/release/app-release.apk
           retention-days: 30

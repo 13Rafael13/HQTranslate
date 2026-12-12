@@ -5,6 +5,7 @@ import android.app.Activity
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.media.projection.MediaProjectionConfig
 import android.media.projection.MediaProjectionManager
 import android.net.Uri
 import android.os.Build
@@ -71,10 +72,7 @@ class MainActivity : ComponentActivity() {
                 onRequestUsageStatsPermission = { openUsageStatsSettings() },
                 onStartFloatingService = { startCapturePermissionFlow() },
                 onStopFloatingService = {
-                    val stopIntent = Intent(this, ScreenTranslatorService::class.java).apply {
-                        action = ScreenTranslatorService.ACTION_STOP
-                    }
-                    startService(stopIntent)
+                    stopService(Intent(this, ScreenTranslatorService::class.java))
                 }
             )
         }
@@ -120,6 +118,13 @@ class MainActivity : ComponentActivity() {
         }
         val projectionManager =
             getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
-        mediaProjectionLauncher.launch(projectionManager.createScreenCaptureIntent())
+        val captureIntent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            projectionManager.createScreenCaptureIntent(
+                MediaProjectionConfig.createConfigForDefaultDisplay()
+            )
+        } else {
+            projectionManager.createScreenCaptureIntent()
+        }
+        mediaProjectionLauncher.launch(captureIntent)
     }
 }

@@ -1,17 +1,21 @@
 package com.hqtranslate.app.overlay
 
 import android.content.Context
+import android.os.Handler
+import android.os.Looper
 import android.speech.tts.TextToSpeech
+import android.widget.Toast
 import java.util.Locale
 
 /**
  * Ideia 7: Native Android Text-To-Speech pronunciation helper (0 MB extra APK weight).
- * Lazily initializes [TextToSpeech] ONLY on the first "Ouvir" tap so zero RAM is used
+ * Lazily initializes TextToSpeech ONLY on the first "Ouvir" tap so zero RAM is used
  * if the user never invokes audio pronunciation.
  */
 class BubbleTtsHelper(context: Context) {
 
     private val appContext = context.applicationContext
+    private val mainHandler = Handler(Looper.getMainLooper())
 
     @Volatile
     private var tts: TextToSpeech? = null
@@ -32,8 +36,15 @@ class BubbleTtsHelper(context: Context) {
             pendingText = cleanText
             pendingLangCode = languageCode
             isReady = false
-            tts = TextToSpeech(appContext) { status ->
-                onTtsInitialized(status)
+            try {
+                tts = TextToSpeech(appContext) { status ->
+                    onTtsInitialized(status)
+                }
+            } catch (_: Throwable) {
+                pendingText = null
+                isReady = false
+                tts = null
+                showToast("TTS indisponível neste aparelho.")
             }
             return
         }
@@ -63,15 +74,31 @@ class BubbleTtsHelper(context: Context) {
             isReady = false
             runCatching { engine.shutdown() }
             tts = null
+            showToast("TTS indisponível neste aparelho.")
         }
     }
 
     private fun speakInternal(engine: TextToSpeech, text: String, languageCode: String) {
-        val targetLocale = mapLocale(languageCode)
-        val langResult = runCatching { engine.setLanguage(targetLocale) }.getOrDefault(TextToSpeech.LANG_NOT_SUPPORTED)
+        val normalizedLang = languageCode.trim().lowercase(Locale.ROOT).ifEmpty { "en" }
+        val targetLocale = mapLocale(normalizedLang)
+        val langResult = runCatching { engine.setLanguage(targetLocale) }
+            .getOrDefault(TextToSpeech.LANG_NOT_SUPPORTED)
+
         if (langResult == TextToSpeech.LANG_MISSING_DATA || langResult == TextToSpeech.LANG_NOT_SUPPORTED) {
-            runCatching { engine.setLanguage(Locale.US) }
+            if (normalizedLang == "ja" || normalizedLang == "ko" || normalizedLang == "es") {
+                showToast("Pacote de voz $normalizedLang não instalado no Android.")
+                return
+            }
+            val fallbackResult = runCatching { engine.setLanguage(Locale.US) }
+                .getOrDefault(TextToSpeech.LANG_NOT_SUPPORTED)
+            if (fallbackResult == TextToSpeech.LANG_MISSING_DATA ||
+                fallbackResult == TextToSpeech.LANG_NOT_SUPPORTED
+            ) {
+                showToast("Pacote de voz $normalizedLang não instalado no Android.")
+                return
+            }
         }
+
         runCatching {
             engine.setSpeechRate(0.95f)
             engine.speak(
@@ -84,12 +111,20 @@ class BubbleTtsHelper(context: Context) {
     }
 
     private fun mapLocale(languageCode: String): Locale {
-        return when (languageCode.trim().lowercase(Locale.ROOT)) {
+        return when (languageCode) {
             "en" -> Locale.US
             "es" -> Locale.forLanguageTag("es-ES")
             "ja" -> Locale.JAPANESE
             "ko" -> Locale.KOREAN
             else -> Locale.US
+        }
+    }
+
+    private fun showToast(message: String) {
+        mainHandler.post {
+            runCatching {
+                Toast.makeText(appContext, message, Toast.LENGTH_SHORT).show()
+            }
         }
     }
 

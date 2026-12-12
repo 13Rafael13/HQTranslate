@@ -2,7 +2,9 @@ package com.hqtranslate.app.translation
 
 import com.hqtranslate.app.core.DetectedComicMode
 import com.hqtranslate.app.core.ImageAnalysis
+import com.hqtranslate.app.core.ScanZone
 import com.hqtranslate.app.core.ScreenTranslationResult
+import com.hqtranslate.app.core.SourceLanguageMode
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -34,11 +36,15 @@ class ContextMemory(
     @Synchronized
     fun findCachedScreen(
         screenHash: Long,
-        scanZone: com.hqtranslate.app.core.ScanZone = com.hqtranslate.app.core.ScanZone.FULL,
-        maxDistance: Int = 5
+        scanZone: ScanZone = ScanZone.FULL,
+        sourceLanguageMode: SourceLanguageMode = SourceLanguageMode.AUTO,
+        activeComicTitle: String = "Geral",
+        maxDistance: Int = 2
     ): ScreenTranslationResult? {
         return screenCache.lastOrNull { cached ->
             cached.scanZone == scanZone &&
+                cached.sourceLanguageMode == sourceLanguageMode &&
+                cached.activeComicTitle.equals(activeComicTitle, ignoreCase = true) &&
                 ImageAnalysis.areScreensSame(cached.screenHash, screenHash, maxDistance)
         }
     }
@@ -48,7 +54,9 @@ class ContextMemory(
         // Replace existing similar screen entry if present
         val existingIndex = screenCache.indexOfFirst {
             it.scanZone == result.scanZone &&
-                ImageAnalysis.areScreensSame(it.screenHash, result.screenHash, maxDistance = 4)
+                it.sourceLanguageMode == result.sourceLanguageMode &&
+                it.activeComicTitle.equals(result.activeComicTitle, ignoreCase = true) &&
+                ImageAnalysis.areScreensSame(it.screenHash, result.screenHash, maxDistance = 2)
         }
         if (existingIndex >= 0) {
             screenCache.removeAt(existingIndex)

@@ -95,7 +95,8 @@ class ReaderProfileRepository(context: Context) {
             }
 
             // Fallback when the reader stayed in foreground longer than the 15s event window
-            val stats = usm.queryUsageStats(UsageStatsManager.INTERVAL_BEST, windowStart, now)
+            val statsWindowStart = now - USAGE_STATS_FALLBACK_LOOKBACK_MS
+            val stats = usm.queryUsageStats(UsageStatsManager.INTERVAL_BEST, statsWindowStart, now)
             stats
                 ?.asSequence()
                 ?.filter { !it.packageName.isNullOrBlank() && !isIgnoredPackage(it.packageName) && it.lastTimeUsed > 0L }
@@ -189,10 +190,19 @@ class ReaderProfileRepository(context: Context) {
             }.getOrDefault(emptyList())
         }
 
-        // Pre-seed smart defaults for popular readers if not saved yet
+        // Pre-seed smart defaults for popular readers if not saved yet, and migrate legacy cropped defaults once
+        val needsFullZoneMigration = !prefs.getBoolean(KEY_MIGRATED_FULL_ZONE_V2, false)
+        var migratedZone = false
         val byPkg = LinkedHashMap<String, ReaderAppProfile>()
         for (profile in saved) {
-            byPkg[profile.packageName] = profile
+            val legacyDefault = LEGACY_CROPPED_DEFAULT_ZONES[profile.packageName]
+            val updated = if (needsFullZoneMigration && legacyDefault != null && profile.scanZone == legacyDefault) {
+                migratedZone = true
+                profile.copy(scanZone = ScanZone.FULL)
+            } else {
+                profile
+            }
+            byPkg[updated.packageName] = updated
         }
         var addedSeed = false
         for (seed in DEFAULT_SEED_PROFILES) {
@@ -202,8 +212,11 @@ class ReaderProfileRepository(context: Context) {
             }
         }
         val merged = byPkg.values.toList()
-        if (raw.isNullOrBlank() || addedSeed) {
+        if (raw.isNullOrBlank() || addedSeed || migratedZone) {
             persistToPrefs(merged)
+        }
+        if (needsFullZoneMigration) {
+            prefs.edit().putBoolean(KEY_MIGRATED_FULL_ZONE_V2, true).apply()
         }
         return merged
     }
@@ -232,9 +245,19 @@ class ReaderProfileRepository(context: Context) {
     companion object {
         private const val PREFS_NAME = "hqtranslate_reader_profiles"
         private const val KEY_PROFILES_JSON = "reader_profiles_v1"
+        private const val KEY_MIGRATED_FULL_ZONE_V2 = "migrated_full_zone_v2"
         private const val USAGE_LOOKBACK_MS = 15_000L
+        private const val USAGE_STATS_FALLBACK_LOOKBACK_MS = 6L * 60L * 60L * 1000L
         private const val OWN_PACKAGE = "com.hqtranslate.app"
         private const val SYSTEM_UI_PACKAGE = "com.android.systemui"
+
+        private val LEGACY_CROPPED_DEFAULT_ZONES = mapOf(
+            "com.naver.linewebtoon" to ScanZone.TOP_HALF,
+            "com.tapastic" to ScanZone.TOP_HALF,
+            "com.android.chrome" to ScanZone.CENTER,
+            "org.mozilla.firefox" to ScanZone.CENTER,
+            "com.brave.browser" to ScanZone.CENTER
+        )
 
         private val DEFAULT_SEED_PROFILES = listOf(
             ReaderAppProfile(
@@ -259,31 +282,31 @@ class ReaderProfileRepository(context: Context) {
                 packageName = "com.naver.linewebtoon",
                 displayName = "WEBTOON",
                 readingMode = ReadingModePreference.WESTERN_LTR,
-                scanZone = ScanZone.TOP_HALF
+                scanZone = ScanZone.FULL
             ),
             ReaderAppProfile(
                 packageName = "com.tapastic",
                 displayName = "Tapas",
                 readingMode = ReadingModePreference.WESTERN_LTR,
-                scanZone = ScanZone.TOP_HALF
+                scanZone = ScanZone.FULL
             ),
             ReaderAppProfile(
                 packageName = "com.android.chrome",
                 displayName = "Chrome",
                 readingMode = ReadingModePreference.AUTO,
-                scanZone = ScanZone.CENTER
+                scanZone = ScanZone.FULL
             ),
             ReaderAppProfile(
                 packageName = "org.mozilla.firefox",
                 displayName = "Firefox",
                 readingMode = ReadingModePreference.AUTO,
-                scanZone = ScanZone.CENTER
+                scanZone = ScanZone.FULL
             ),
             ReaderAppProfile(
                 packageName = "com.brave.browser",
                 displayName = "Brave",
                 readingMode = ReadingModePreference.AUTO,
-                scanZone = ScanZone.CENTER
+                scanZone = ScanZone.FULL
             )
         )
     }

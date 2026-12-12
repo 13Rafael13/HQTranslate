@@ -1,5 +1,6 @@
 package com.hqtranslate.app.translation
 
+import com.hqtranslate.app.data.GenderHint
 import com.hqtranslate.app.data.GlossaryEntry
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -14,10 +15,9 @@ enum class LlmEngineStatus(val labelPt: String) {
 /**
  * Stage 2: Lightweight Context & Glossary Revisor ("ajustadora").
  * Designed for 4GB RAM phones without loading 500MB+ heavy native runtimes:
- *  - Skips trivial 1-2 word bubbles ("Yes!", "No.", "Wait!") to save CPU & battery.
- *  - Compares English original + Stage 1 draft + previous bubbles + active comic glossary (Ideia 5).
- *  - Polishes robotic comic expressions, enforces character names & gender consistency,
- *    preserves comic punctuation ("?!", "..."), and compacts overly long phrases to fit speech bubbles.
+ *  - Always applies glossary enforcement, gender consistency, and comic punctuation even on short/CJK bubbles.
+ *  - Skips the longer English-to-PT idiom replacement pass on trivial 1-2 word bubbles to save CPU & battery.
+ *  - Compares original + Stage 1 draft + previous bubbles + active comic glossary (Ideia 5).
  */
 class MiniLlmRevisor {
 
@@ -26,9 +26,9 @@ class MiniLlmRevisor {
         private set
 
     fun shouldRevise(originalEn: String, draftPt: String): Boolean {
-        val words = originalEn.trim().split(Regex("\\s+")).filter { it.isNotBlank() }
-        if (words.size <= 2 && originalEn.length <= 12) return false
         if (draftPt.isBlank()) return false
+        val words = originalEn.trim().split(WHITESPACE_REGEX).filter { it.isNotBlank() }
+        if (words.size <= 2 && originalEn.length <= 12) return false
         return true
     }
 
@@ -39,7 +39,7 @@ class MiniLlmRevisor {
         glossary: List<GlossaryEntry>,
         maxCharsHint: Int
     ): Pair<String, Boolean> = withContext(Dispatchers.Default) {
-        if (!shouldRevise(originalEn, draftPt)) {
+        if (draftPt.isBlank()) {
             return@withContext draftPt to false
         }
 
@@ -61,18 +61,67 @@ class MiniLlmRevisor {
         glossary: List<GlossaryEntry> = emptyList(),
         maxCharsHint: Int = 80
     ): String {
-        var text = draftPt.trim().replace(Regex("\\s+"), " ")
+        var text = draftPt.trim().replace(WHITESPACE_REGEX, " ")
 
-        // 1) Enforce glossary targets (character names & fixed comic terms)
+        // 1) Always enforce glossary targets (character names & fixed comic terms)
         for (entry in glossary) {
-            if (entry.originalTerm.isNotBlank()) {
-                val regex = Regex("\\b${Regex.escape(entry.originalTerm)}\\b", RegexOption.IGNORE_CASE)
-                text = regex.replace(text, entry.effectiveTarget)
+            val term = entry.originalTerm
+            if (term.isNotBlank()) {
+                val hasNonAscii = term.any { it.code >= 128 }
+                val pattern = if (hasNonAscii) {
+                    Regex.escape(term)
+                } else {
+                    "\\b${Regex.escape(term)}\\b"
+                }
+                val regex = Regex(pattern, RegexOption.IGNORE_CASE)
+                text = regex.replace(text, Regex.escapeReplacement(entry.effectiveTarget))
             }
         }
 
-        // 2) Natural Brazilian Portuguese comic-book phrasing (replaces literal/robotic translations)
-        val comicReplacements = listOf(
+        // 2) Always enforce gender consistency based on glossary hints + recent context
+        text = applyGenderConsistency(text, glossary, recentContext)
+
+        // 3) Natural Brazilian Portuguese comic-book phrasing (skip idiom list on trivial 1-2 word bubbles)
+        if (shouldRevise(originalEn, draftPt)) {
+            for ((pattern, replacement) in COMIC_REPLACEMENTS) {
+                text = pattern.replace(text, replacement)
+            }
+
+            // Compact filler words if translation is noticeably longer than bubble budget
+            if (text.length > maxCharsHint + 10) {
+                text = text
+                    .replace(LEADING_EU_REGEX, "")
+                    .replace(PARA_VOCE_REGEX, " pra você")
+                    .trim()
+            }
+        }
+
+        // 4) Always preserve emphatic comic punctuation from original ("?!" / "...")
+        val origTrim = originalEn.trim()
+        if (origTrim.endsWith("?!") && !text.endsWith("?!")) {
+            text = text.trimEnd('?', '!', '.') + "?!"
+        } else if (origTrim.endsWith("...") && !text.endsWith("...")) {
+            text = text.trimEnd('.') + "..."
+        }
+
+        // 5) Keep consistent capitalization if original started uppercase
+        if (text.isNotEmpty() && origTrim.firstOrNull()?.isUpperCase() == true) {
+            text = text.replaceFirstChar { it.uppercaseChar() }
+        }
+
+        return text
+    }
+
+    fun unloadModel() {
+        status = LlmEngineStatus.UNLOADED
+    }
+
+    companion object {
+        private val WHITESPACE_REGEX = Regex("\\s+")
+        private val LEADING_EU_REGEX = Regex("^Eu\\s+", RegexOption.IGNORE_CASE)
+        private val PARA_VOCE_REGEX = Regex("\\s+para você\\b", RegexOption.IGNORE_CASE)
+
+        private val COMIC_REPLACEMENTS: List<Pair<Regex, String>> = listOf(
             Regex("\\bO que diabos\\b", RegexOption.IGNORE_CASE) to "Que diabos",
             Regex("\\bEu não posso acreditar\\b", RegexOption.IGNORE_CASE) to "Não acredito",
             Regex("\\bEu não consigo acreditar\\b", RegexOption.IGNORE_CASE) to "Não consigo acreditar",
@@ -86,35 +135,76 @@ class MiniLlmRevisor {
             Regex("\\bNão se preocupe com isso\\b", RegexOption.IGNORE_CASE) to "Relaxa",
             Regex("\\bSaia do meu caminho\\b", RegexOption.IGNORE_CASE) to "Sai da frente"
         )
-        for ((pattern, replacement) in comicReplacements) {
-            text = pattern.replace(text, replacement)
+
+        private val MASCULINO_ARTICLE_FIXES: List<Pair<String, String>> = listOf(
+            "pela" to "pelo",
+            "da" to "do",
+            "na" to "no",
+            "a" to "o"
+        )
+
+        private val FEMININO_ARTICLE_FIXES: List<Pair<String, String>> = listOf(
+            "pelo" to "pela",
+            "do" to "da",
+            "no" to "na",
+            "o" to "a"
+        )
+
+        internal fun applyGenderConsistency(
+            text: String,
+            glossary: List<GlossaryEntry>,
+            recentContext: List<BubbleHistoryItem> = emptyList()
+        ): String {
+            if (text.isBlank() || glossary.isEmpty()) return text
+            var result = text
+
+            val recentBlob = if (recentContext.isEmpty()) {
+                ""
+            } else {
+                recentContext.joinToString(" ") { "${it.originalEn} ${it.finalPt}" }
+            }
+
+            val genderedEntries = glossary
+                .filter { it.genderHint != GenderHint.NEUTRO && it.effectiveTarget.isNotBlank() }
+                .sortedWith(
+                    compareByDescending<GlossaryEntry> {
+                        recentBlob.isNotEmpty() && recentBlob.contains(it.effectiveTarget, ignoreCase = true)
+                    }.thenByDescending { it.effectiveTarget.length }
+                )
+
+            for (entry in genderedEntries) {
+                val name = entry.effectiveTarget.trim()
+                if (name.isEmpty()) continue
+                val escapedName = Regex.escape(name)
+                val trailingBoundary = if (name.any { it.code >= 128 }) "" else "(?![\\p{L}\\p{N}_])"
+                val replacements = when (entry.genderHint) {
+                    GenderHint.MASCULINO -> MASCULINO_ARTICLE_FIXES
+                    GenderHint.FEMININO -> FEMININO_ARTICLE_FIXES
+                    GenderHint.NEUTRO -> continue
+                }
+                for ((wrongArticle, rightArticle) in replacements) {
+                    val pattern = Regex(
+                        "(?<![\\p{L}\\p{N}_])($wrongArticle)(\\s+)($escapedName)$trailingBoundary",
+                        RegexOption.IGNORE_CASE
+                    )
+                    result = pattern.replace(result) { match ->
+                        val matchedArticle = match.groupValues[1]
+                        val spaces = match.groupValues[2]
+                        val matchedName = match.groupValues[3]
+                        val adjustedArticle = matchCase(matchedArticle, rightArticle)
+                        "$adjustedArticle$spaces$matchedName"
+                    }
+                }
+            }
+            return result
         }
 
-        // 3) Compact filler words if translation is noticeably longer than bubble budget
-        if (text.length > maxCharsHint + 10) {
-            text = text
-                .replace(Regex("^Eu\\s+", RegexOption.IGNORE_CASE), "")
-                .replace(Regex("\\s+para você\\b", RegexOption.IGNORE_CASE), " pra você")
-                .trim()
+        private fun matchCase(template: String, replacement: String): String {
+            return when {
+                template.length > 1 && template.all { it.isUpperCase() } -> replacement.uppercase()
+                template.firstOrNull()?.isUpperCase() == true -> replacement.replaceFirstChar { it.uppercaseChar() }
+                else -> replacement
+            }
         }
-
-        // 4) Preserve emphatic comic punctuation from English original ("?!" / "...")
-        val origTrim = originalEn.trim()
-        if (origTrim.endsWith("?!") && !text.endsWith("?!")) {
-            text = text.trimEnd('?', '!', '.') + "?!"
-        } else if (origTrim.endsWith("...") && !text.endsWith("...")) {
-            text = text.trimEnd('.') + "..."
-        }
-
-        // 5) Keep consistent capitalization if original English started uppercase
-        if (text.isNotEmpty() && origTrim.firstOrNull()?.isUpperCase() == true) {
-            text = text.replaceFirstChar { it.uppercaseChar() }
-        }
-
-        return text
-    }
-
-    fun unloadModel() {
-        status = LlmEngineStatus.UNLOADED
     }
 }
