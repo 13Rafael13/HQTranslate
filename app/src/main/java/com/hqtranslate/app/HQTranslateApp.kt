@@ -9,38 +9,32 @@ import com.hqtranslate.app.translation.ContextMemory
 import com.hqtranslate.app.translation.FastOfflineTranslator
 import com.hqtranslate.app.translation.MiniLlmRevisor
 
+/**
+ * Lazy-initialized Application container so idle RAM stays minimal on 4GB devices.
+ * Heavy modules (OCR, Translator) are only instantiated on first use and released when idle.
+ */
 class HQTranslateApp : Application() {
 
-    lateinit var preferences: AppPreferences
-        private set
-    lateinit var glossaryRepository: GlossaryRepository
-        private set
-    lateinit var contextMemory: ContextMemory
-        private set
-    lateinit var ocrEngine: ComicOcrEngine
-        private set
-    lateinit var fastTranslator: FastOfflineTranslator
-        private set
-    lateinit var miniLlmRevisor: MiniLlmRevisor
-        private set
-    lateinit var ramManager: RamManager
-        private set
-
-    override fun onCreate() {
-        super.onCreate()
-        preferences = AppPreferences(this)
-        glossaryRepository = GlossaryRepository(this)
-        contextMemory = ContextMemory()
-        ocrEngine = ComicOcrEngine()
-        fastTranslator = FastOfflineTranslator()
-        miniLlmRevisor = MiniLlmRevisor(this)
-        ramManager = RamManager(this, miniLlmRevisor, contextMemory)
+    val preferences: AppPreferences by lazy { AppPreferences(this) }
+    val glossaryRepository: GlossaryRepository by lazy { GlossaryRepository(this) }
+    val contextMemory: ContextMemory by lazy { ContextMemory() }
+    val ocrEngine: ComicOcrEngine by lazy { ComicOcrEngine() }
+    val fastTranslator: FastOfflineTranslator by lazy { FastOfflineTranslator() }
+    val miniLlmRevisor: MiniLlmRevisor by lazy { MiniLlmRevisor() }
+    val ramManager: RamManager by lazy {
+        RamManager(
+            context = this,
+            revisor = miniLlmRevisor,
+            contextMemory = contextMemory,
+            onReleaseHeavyModules = {
+                ocrEngine.release()
+                fastTranslator.release()
+            }
+        )
     }
 
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
-        if (::ramManager.isInitialized) {
-            ramManager.onTrimMemory(level)
-        }
+        ramManager.onTrimMemory(level)
     }
 }

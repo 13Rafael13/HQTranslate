@@ -18,6 +18,9 @@ android {
         vectorDrawables {
             useSupportLibrary = true
         }
+        ndk {
+            abiFilters += listOf("arm64-v8a", "armeabi-v7a")
+        }
     }
 
     buildTypes {
@@ -79,9 +82,6 @@ dependencies {
 
     // Stage 1: Fast offline neural translator (EN -> PT, ~50MB RAM)
     implementation("com.google.mlkit:translate:17.0.3")
-
-    // Stage 2: Optional on-device mini-LLM inference (MediaPipe GenAI, loaded lazily & auto-unloaded)
-    implementation("com.google.mediapipe:tasks-genai:0.10.22")
 
     testImplementation("junit:junit:4.13.2")
     debugImplementation("androidx.compose.ui:ui-tooling")

@@ -15,13 +15,8 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.content.ContextCompat
-import androidx.lifecycle.lifecycleScope
 import com.hqtranslate.app.overlay.ScreenTranslatorService
 import com.hqtranslate.app.ui.HQTranslateAppUi
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
-import java.io.File
 
 class MainActivity : ComponentActivity() {
 
@@ -43,15 +38,7 @@ class MainActivity : ComponentActivity() {
 
     private val notificationPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
-    ) { /* Optional on Android 13+; service still works */ }
-
-    private val modelFilePickerLauncher = registerForActivityResult(
-        ActivityResultContracts.OpenDocument()
-    ) { uri: Uri? ->
-        if (uri != null) {
-            importLocalLlmModel(uri)
-        }
-    }
+    ) { /* Optional on Android 13+ */ }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -82,9 +69,6 @@ class MainActivity : ComponentActivity() {
                         action = ScreenTranslatorService.ACTION_STOP
                     }
                     startService(stopIntent)
-                },
-                onPickLocalLlmModel = {
-                    modelFilePickerLauncher.launch(arrayOf("*/*"))
                 }
             )
         }
@@ -112,37 +96,5 @@ class MainActivity : ComponentActivity() {
         val projectionManager =
             getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
         mediaProjectionLauncher.launch(projectionManager.createScreenCaptureIntent())
-    }
-
-    private fun importLocalLlmModel(uri: Uri) {
-        Toast.makeText(this, "Importando modelo local...", Toast.LENGTH_SHORT).show()
-        lifecycleScope.launch {
-            val copiedPath = withContext(Dispatchers.IO) {
-                runCatching {
-                    val modelsDir = File(filesDir, "models").apply { mkdirs() }
-                    val target = File(modelsDir, "mini_llm_revisor.task")
-                    contentResolver.openInputStream(uri)?.use { input ->
-                        target.outputStream().use { output ->
-                            input.copyTo(output)
-                        }
-                    }
-                    target.absolutePath
-                }.getOrNull()
-            }
-            if (copiedPath != null) {
-                app.preferences.update { it.copy(localLlmModelPath = copiedPath) }
-                Toast.makeText(
-                    this@MainActivity,
-                    "Mini-LLM pronta! Será carregada sob demanda.",
-                    Toast.LENGTH_LONG
-                ).show()
-            } else {
-                Toast.makeText(
-                    this@MainActivity,
-                    "Não foi possível importar o arquivo de modelo.",
-                    Toast.LENGTH_LONG
-                ).show()
-            }
-        }
     }
 }

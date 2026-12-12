@@ -10,15 +10,18 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.graphics.PixelFormat
+import android.graphics.Rect
 import android.media.projection.MediaProjectionManager
 import android.os.Build
 import android.os.IBinder
+import android.provider.Settings
 import android.util.DisplayMetrics
 import android.view.Gravity
 import android.view.View
 import android.view.WindowManager
 import android.widget.Toast
 import androidx.core.app.NotificationCompat
+import androidx.core.content.IntentCompat
 import com.hqtranslate.app.HQTranslateApp
 import com.hqtranslate.app.MainActivity
 import com.hqtranslate.app.R
@@ -39,13 +42,12 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 /**
- * Foreground Service powering HQTranslate:
- * - Hosts the draggable side floating button
- * - Captures screen on-demand via MediaProjection when tapped
- * - Uses 64-bit dHash screen cache to immediately restore previous translation if screen didn't change
- * - Runs Stage 1 fast offline translation (instant mask) + Stage 2 Mini-LLM revision (progressive update)
+ * Ultra-lightweight Foreground Service powering HQTranslate ("em pedaços" for 4GB RAM):
+ * - Registers MediaProjection.Callback properly for Android 14/15
+ * - Captures at 50% scale (4x less RAM) and recycles the bitmap right after OCR
+ * - Uses 64-bit dHash screen cache to immediately restore previous translation on the same screen
+ * - Runs Stage 1 fast offline translation + Stage 2 lightweight context/glossary revisor
  * - Auto-dismisses the mask when user scrolls up/down
- * - Notifies RamManager for 4GB RAM idle auto-unload (Ideia 6)
  */
 class ScreenTranslatorService : Service() {
 
@@ -76,39 +78,66 @@ class ScreenTranslatorService : Service() {
         }
 
         val notification = buildNotification()
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(
-                NOTIFICATION_ID,
-                notification,
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
-            )
-        } else {
-            startForeground(NOTIFICATION_ID, notification)
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                startForeground(
+                    NOTIFICATION_ID,
+                    notification,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+                )
+            } else {
+                startForeground(NOTIFICATION_ID, notification)
+            }
+        } catch (e: Exception) {
+            Toast.makeText(this, "Erro ao iniciar serviço: ${e.message}", Toast.LENGTH_LONG).show()
+            stopSelf()
+            return START_NOT_STICKY
+        }
+
+        if (!Settings.canDrawOverlays(this)) {
+            Toast.makeText(this, "Ative a permissão de sobreposição primeiro.", Toast.LENGTH_LONG).show()
+            stopSelf()
+            return START_NOT_STICKY
         }
 
         val resultCode = intent?.getIntExtra(EXTRA_RESULT_CODE, Activity.RESULT_CANCELED)
             ?: Activity.RESULT_CANCELED
-        @Suppress("DEPRECATION")
-        val resultData: Intent? = intent?.getParcelableExtra(EXTRA_RESULT_DATA)
+        val resultData: Intent? = intent?.let {
+            IntentCompat.getParcelableExtra(it, EXTRA_RESULT_DATA, Intent::class.java)
+        }
 
         if (resultCode == Activity.RESULT_OK && resultData != null) {
-            val projectionManager =
-                getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
-            val projection = projectionManager.getMediaProjection(resultCode, resultData)
-            if (projection != null) {
-                capturer?.release()
-                capturer = ScreenCapturer(this, projection)
-                attachSideButton()
-                _isRunning.value = true
-                Toast.makeText(this, "Botão lateral HQTranslate ativado!", Toast.LENGTH_SHORT).show()
-            } else {
+            try {
+                val projectionManager =
+                    getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+                val projection = projectionManager.getMediaProjection(resultCode, resultData)
+                if (projection != null) {
+                    capturer?.release()
+                    capturer = ScreenCapturer(
+                        context = this,
+                        mediaProjection = projection,
+                        onProjectionStopped = { stopSelf() }
+                    )
+                    attachSideButton()
+                    _isRunning.value = true
+                    Toast.makeText(this, "Botão lateral HQTranslate ativado!", Toast.LENGTH_SHORT).show()
+                } else {
+                    Toast.makeText(this, "Captura de tela não autorizada.", Toast.LENGTH_SHORT).show()
+                    stopSelf()
+                }
+            } catch (e: Exception) {
+                Toast.makeText(
+                    this,
+                    "Falha na captura: ${e.javaClass.simpleName}: ${e.message}",
+                    Toast.LENGTH_LONG
+                ).show()
                 stopSelf()
             }
         } else if (capturer == null) {
             stopSelf()
         }
 
-        return START_STICKY
+        return START_NOT_STICKY
     }
 
     private fun attachSideButton() {
@@ -141,7 +170,6 @@ class ScreenTranslatorService : Service() {
                 runCatching { windowManager.updateViewLayout(sideButton, params) }
             },
             onDragFinished = {
-                // Snap cleanly to left or right edge
                 val screenW = resources.displayMetrics.widthPixels
                 params.x = if (params.x + sizePx / 2 < screenW / 2) 0 else screenW - sizePx
                 runCatching { windowManager.updateViewLayout(sideButton, params) }
@@ -170,12 +198,10 @@ class ScreenTranslatorService : Service() {
     }
 
     private fun handleSideButtonTap() {
-        // If overlay is currently shown, tapping the side button hides it
         if (overlayVisible) {
             hideOverlayMask()
             return
         }
-
         if (activeTranslateJob?.isActive == true) return
         activeTranslateJob = serviceScope.launch {
             runTranslationFlow()
@@ -189,21 +215,23 @@ class ScreenTranslatorService : Service() {
 
         sideButton?.isBusy = true
         try {
-            // Hide side button briefly so it does not appear in the screenshot
+            // STEP 1 (Captura leve 50%): Hide side button briefly for a clean screenshot
             sideButton?.visibility = View.INVISIBLE
-            delay(75L)
-            val bitmap = withContext(Dispatchers.Default) { screenCapturer.captureSingleFrame() }
+            delay(70L)
+            val captured = withContext(Dispatchers.Default) { screenCapturer.captureSingleFrame() }
             sideButton?.visibility = View.VISIBLE
 
-            if (bitmap == null) {
+            if (captured == null) {
                 Toast.makeText(this, "Não foi possível capturar a tela.", Toast.LENGTH_SHORT).show()
                 return
             }
 
-            // 1) Compute fast 64-bit dHash and check if we already translated this exact screen
+            val bitmap = captured.bitmap
             val screenHash = withContext(Dispatchers.Default) {
                 ImageAnalysis.computeScreenDHash(bitmap)
             }
+
+            // STEP 2 (Cache): If exact same screen, discard bitmap and restore immediately!
             val cached = app.contextMemory.findCachedScreen(screenHash)
             if (cached != null && cached.bubbles.isNotEmpty()) {
                 bitmap.recycle()
@@ -217,27 +245,37 @@ class ScreenTranslatorService : Service() {
                 return
             }
 
-            // 2) Detect HQ (color) vs Mangá (B&W)
+            // STEP 3 (Só OCR + Cor/P&B): Extract text & colors, then FREE bitmap RAM immediately!
             val comicMode = withContext(Dispatchers.Default) {
                 ImageAnalysis.detectComicMode(bitmap, settings.readingMode)
             }
-
-            // 3) Run coarse-to-fine grid OCR + SFX filter + reading order sort
-            val detectedBubbles = withContext(Dispatchers.Default) {
+            val detectedBubblesHalfRes = withContext(Dispatchers.Default) {
                 app.ocrEngine.detectBubbles(
                     screenBitmap = bitmap,
                     comicMode = comicMode,
                     filterSfx = settings.filterSfx
                 )
             }
-            bitmap.recycle()
+            bitmap.recycle() // Zero image RAM during translation!
 
-            if (detectedBubbles.isEmpty()) {
+            if (detectedBubblesHalfRes.isEmpty()) {
                 Toast.makeText(this, "Nenhum texto encontrado na tela.", Toast.LENGTH_SHORT).show()
                 return
             }
 
-            // 4) Stage 1: Fast offline translation (ML Kit EN -> PT) — shows mask immediately!
+            // Map 50%-resolution OCR boxes back to full screen coordinates
+            val detectedBubbles = detectedBubblesHalfRes.map { b ->
+                b.copy(
+                    bounds = Rect(
+                        (b.bounds.left * captured.scaleX).toInt(),
+                        (b.bounds.top * captured.scaleY).toInt(),
+                        (b.bounds.right * captured.scaleX).toInt(),
+                        (b.bounds.bottom * captured.scaleY).toInt()
+                    )
+                )
+            }
+
+            // STEP 4 (Só Tradutor Estágio 1): Fast offline EN -> PT, renders mask immediately!
             val stage1Bubbles = withContext(Dispatchers.Default) {
                 app.fastTranslator.ensureModelDownloaded()
                 detectedBubbles.map { bubble ->
@@ -254,7 +292,6 @@ class ScreenTranslatorService : Service() {
                 stage2Running = stage2Enabled
             )
 
-            // Save initial result to screen cache right away
             app.contextMemory.putCachedScreen(
                 ScreenTranslationResult(
                     screenHash = screenHash,
@@ -264,7 +301,7 @@ class ScreenTranslatorService : Service() {
             )
             app.ramManager.recordActivity(settings.autoUnloadIdleMinutes)
 
-            // 5) Stage 2: Mini-LLM / Context Revisor refines only bubbles that need polish
+            // STEP 5 (Só Revisor Estágio 2): Polishes natural comic PT + glossary + context
             var finalBubbles = stage1Bubbles
             if (stage2Enabled) {
                 val mutableBubbles = stage1Bubbles.toMutableList()
@@ -278,7 +315,6 @@ class ScreenTranslatorService : Service() {
                         draftPt = b.draftTranslation,
                         recentContext = recentContext,
                         glossary = glossary,
-                        modelPath = settings.localLlmModelPath,
                         maxCharsHint = maxCharsHint
                     )
                     if (changed) {
@@ -286,14 +322,6 @@ class ScreenTranslatorService : Service() {
                             finalTranslation = revised,
                             isRevisedByLlm = true
                         )
-                        if (overlayVisible) {
-                            overlayView?.updateBubbles(
-                                newBubbles = mutableBubbles.toList(),
-                                comicMode = comicMode,
-                                fromCache = false,
-                                stage2Running = i < mutableBubbles.lastIndex
-                            )
-                        }
                     }
                     recentContext.add(
                         BubbleHistoryItem(
@@ -324,7 +352,6 @@ class ScreenTranslatorService : Service() {
                 )
             }
 
-            // Record bubbles into sliding context memory for next page coherence
             app.contextMemory.recordBubbles(
                 finalBubbles.map { b ->
                     BubbleHistoryItem(
@@ -337,6 +364,8 @@ class ScreenTranslatorService : Service() {
                 }
             )
             app.ramManager.recordActivity(settings.autoUnloadIdleMinutes)
+        } catch (e: Exception) {
+            Toast.makeText(this, "Erro ao traduzir: ${e.message}", Toast.LENGTH_SHORT).show()
         } finally {
             sideButton?.visibility = View.VISIBLE
             sideButton?.isBusy = false
@@ -373,7 +402,6 @@ class ScreenTranslatorService : Service() {
                 gravity = Gravity.TOP or Gravity.START
             }
 
-            // Remove & re-add side button after overlay so the side button always stays on top
             windowManager.addView(overlayView, params)
             bringSideButtonToFront()
             overlayVisible = true

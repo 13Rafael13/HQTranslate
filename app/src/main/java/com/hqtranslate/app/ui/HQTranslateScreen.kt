@@ -84,8 +84,7 @@ fun HQTranslateAppUi(
     hasOverlayPermission: () -> Boolean,
     onRequestOverlayPermission: () -> Unit,
     onStartFloatingService: () -> Unit,
-    onStopFloatingService: () -> Unit,
-    onPickLocalLlmModel: () -> Unit
+    onStopFloatingService: () -> Unit
 ) {
     MaterialTheme(colorScheme = HQColorScheme) {
         var selectedTab by remember { mutableIntStateOf(0) }
@@ -97,7 +96,7 @@ fun HQTranslateAppUi(
                         Column {
                             Text("HQTranslate", fontWeight = FontWeight.Bold)
                             Text(
-                                "Tradutor Offline de HQ & Mangá (4 GB RAM)",
+                                "Tradutor Offline Ultra-Leve (4 GB RAM)",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = Color(0xFFA0A7C0)
                             )
@@ -143,8 +142,7 @@ fun HQTranslateAppUi(
                         hasOverlayPermission = hasOverlayPermission,
                         onRequestOverlayPermission = onRequestOverlayPermission,
                         onStartFloatingService = onStartFloatingService,
-                        onStopFloatingService = onStopFloatingService,
-                        onPickLocalLlmModel = onPickLocalLlmModel
+                        onStopFloatingService = onStopFloatingService
                     )
                     1 -> GlossaryTab(app = app)
                     2 -> MemoryHistoryTab(app = app)
@@ -160,8 +158,7 @@ private fun DashboardTab(
     hasOverlayPermission: () -> Boolean,
     onRequestOverlayPermission: () -> Unit,
     onStartFloatingService: () -> Unit,
-    onStopFloatingService: () -> Unit,
-    onPickLocalLlmModel: () -> Unit
+    onStopFloatingService: () -> Unit
 ) {
     val settings by app.preferences.settings.collectAsState()
     val ram by app.ramManager.telemetry.collectAsState()
@@ -335,9 +332,9 @@ private fun DashboardTab(
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
-                            Text("Estágio 2: Mini-LLM Revisora", fontWeight = FontWeight.Medium)
+                            Text("Estágio 2: Revisor Leve de HQ", fontWeight = FontWeight.Medium)
                             Text(
-                                "Ajusta falas robóticas usando contexto anterior + glossário.",
+                                "Ajusta falas robóticas usando contexto + glossário sem pesar na RAM.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = Color(0xFFA0A7C0)
                             )
@@ -348,34 +345,6 @@ private fun DashboardTab(
                                 app.preferences.update { it.copy(enableStage2Revisor = enabled) }
                             }
                         )
-                    }
-
-                    Spacer(Modifier.height(8.dp))
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        OutlinedButton(
-                            onClick = onPickLocalLlmModel,
-                            modifier = Modifier.weight(1f)
-                        ) {
-                            Icon(Icons.Default.AutoAwesome, contentDescription = null)
-                            Spacer(Modifier.width(6.dp))
-                            Text(
-                                if (settings.localLlmModelPath.isBlank()) "Carregar .task (opcional)"
-                                else "Trocar Mini-LLM"
-                            )
-                        }
-                        if (settings.localLlmModelPath.isNotBlank()) {
-                            OutlinedButton(
-                                onClick = {
-                                    app.ramManager.forceUnloadNow()
-                                    app.preferences.update { it.copy(localLlmModelPath = "") }
-                                }
-                            ) {
-                                Text("Remover")
-                            }
-                        }
                     }
 
                     Spacer(Modifier.height(12.dp))

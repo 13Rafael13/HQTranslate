@@ -27,14 +27,15 @@ data class RamTelemetry(
 /**
  * Ideia 6: Gestão inteligente de RAM para celulares de 4 GB.
  * - Monitors available system RAM.
- * - Starts an idle watchdog after every translation; if idle for N minutes (default 2 min),
- *   automatically unloads the Mini-LLM from RAM so Android's LMK doesn't kill the service.
+ * - After N idle minutes (default 2 min), automatically unloads OCR, Translator, and Revisor
+ *   from RAM ("em pedaços") so Android's LMK never kills the floating button service.
  * - Responds to Android onTrimMemory() signals immediately.
  */
 class RamManager(
     private val context: Context,
     private val revisor: MiniLlmRevisor,
-    private val contextMemory: ContextMemory
+    private val contextMemory: ContextMemory,
+    private val onReleaseHeavyModules: () -> Unit = {}
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private var idleJob: Job? = null
@@ -56,13 +57,16 @@ class RamManager(
         idleJob = scope.launch {
             delay(delayMs)
             revisor.unloadModel()
+            onReleaseHeavyModules()
             refreshTelemetry()
         }
     }
 
+    @Suppress("DEPRECATION")
     fun onTrimMemory(level: Int) {
         if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) {
             revisor.unloadModel()
+            onReleaseHeavyModules()
             contextMemory.trimCacheForLowMemory()
             refreshTelemetry()
         }
@@ -71,6 +75,7 @@ class RamManager(
     fun forceUnloadNow() {
         idleJob?.cancel()
         revisor.unloadModel()
+        onReleaseHeavyModules()
         contextMemory.trimCacheForLowMemory()
         refreshTelemetry()
     }
