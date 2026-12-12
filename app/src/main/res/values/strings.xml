@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">HQTranslate</string>
+    <string name="notification_channel_name">Tradução de Tela HQTranslate</string>
+    <string name="notification_title">HQTranslate ativo</string>
+    <string name="notification_text">Toque no botão lateral para traduzir a tela.</string>
+</resources>
