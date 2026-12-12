@@ -22,11 +22,12 @@ data class CapturedScreen(
 )
 
 /**
- * Lightweight on-demand screen capturer optimized for 4GB RAM phones:
- * 1) Registers MediaProjection.Callback BEFORE createVirtualDisplay() (required on Android 14+/API 34+!)
- * 2) Captures at 50% resolution (4x less RAM and 3x faster OCR!) and returns scale factors so overlay
- *    coordinates map back pixel-perfectly to the real screen.
- * 3) Uses maxImages = 1 and releases frames immediately to keep graphic memory tiny.
+ * Ideia 2: On-demand screen capturer with zero idle GPU/buffer usage:
+ * 1) Registers MediaProjection.Callback BEFORE createVirtualDisplay() (required on Android 14/15).
+ * 2) Keeps VirtualDisplay created with surface = null while idle (no active mirroring, no ImageReader RAM).
+ * 3) Creates a temporary ImageReader ONLY during the ~80ms capture window, attaches its surface,
+ *    grabs 1 frame at 50% scale (4x less RAM), then immediately detaches surface (null) and closes ImageReader.
+ * 4) Supports pauseIdleResources() when screen turns off.
  */
 class ScreenCapturer(
     context: Context,
@@ -36,8 +37,9 @@ class ScreenCapturer(
     private val windowManager = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
     private val mainHandler = Handler(Looper.getMainLooper())
 
-    private var imageReader: ImageReader? = null
     private var virtualDisplay: VirtualDisplay? = null
+    @Volatile
+    private var activeReader: ImageReader? = null
 
     private val fullWidth: Int
     private val fullHeight: Int
@@ -62,70 +64,84 @@ class ScreenCapturer(
         fullHeight = metrics.heightPixels.coerceAtLeast(640)
         densityDpi = metrics.densityDpi
 
-        // Half-resolution capture: 75% less RAM per frame while keeping comic text crisp for OCR
         captureWidth = (fullWidth / 2).coerceAtLeast(360)
         captureHeight = (fullHeight / 2).coerceAtLeast(640)
 
-        // CRITICAL for Android 14+ (API 34/35): MUST register callback before createVirtualDisplay!
+        // CRITICAL for Android 14+ (API 34/35): register callback before createVirtualDisplay
         mediaProjection.registerCallback(projectionCallback, mainHandler)
 
-        imageReader = ImageReader.newInstance(captureWidth, captureHeight, PixelFormat.RGBA_8888, 2)
+        // Start paused (surface = null) so GPU doesn't mirror frames while idle!
         virtualDisplay = mediaProjection.createVirtualDisplay(
             "HQTranslateCapture",
             captureWidth,
             captureHeight,
-            densityDpi / 2,
+            (densityDpi / 2).coerceAtLeast(120),
             DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
-            imageReader!!.surface,
+            null,
             null,
             mainHandler
         )
     }
 
     suspend fun captureSingleFrame(): CapturedScreen? = withTimeoutOrNull(2500L) {
-        val reader = imageReader ?: return@withTimeoutOrNull null
+        val vd = virtualDisplay ?: return@withTimeoutOrNull null
 
-        // Drain any stale frame first
-        runCatching { reader.acquireLatestImage()?.close() }
+        // Close any leftover reader before starting fresh
+        pauseIdleResources()
 
-        val bitmap = suspendCancellableCoroutine<Bitmap?> { cont ->
-            var resumed = false
-            val listener = ImageReader.OnImageAvailableListener { r ->
-                if (resumed) return@OnImageAvailableListener
-                val image = runCatching { r.acquireLatestImage() }.getOrNull()
-                    ?: return@OnImageAvailableListener
-                resumed = true
-                r.setOnImageAvailableListener(null, null)
-                val bmp = runCatching {
-                    val plane = image.planes[0]
-                    val buffer = plane.buffer
-                    val pixelStride = plane.pixelStride
-                    val rowStride = plane.rowStride
-                    val rowPadding = rowStride - pixelStride * captureWidth
+        val reader = ImageReader.newInstance(captureWidth, captureHeight, PixelFormat.RGBA_8888, 2)
+        activeReader = reader
 
-                    val padded = Bitmap.createBitmap(
-                        captureWidth + rowPadding / pixelStride,
-                        captureHeight,
-                        Bitmap.Config.ARGB_8888
-                    )
-                    padded.copyPixelsFromBuffer(buffer)
-                    if (padded.width == captureWidth) {
-                        padded
-                    } else {
-                        val cropped = Bitmap.createBitmap(padded, 0, 0, captureWidth, captureHeight)
-                        padded.recycle()
-                        cropped
+        val bitmap = try {
+            suspendCancellableCoroutine<Bitmap?> { cont ->
+                var resumed = false
+                val listener = ImageReader.OnImageAvailableListener { r ->
+                    if (resumed) return@OnImageAvailableListener
+                    val image = runCatching { r.acquireLatestImage() }.getOrNull()
+                        ?: return@OnImageAvailableListener
+                    resumed = true
+                    r.setOnImageAvailableListener(null, null)
+
+                    val bmp = runCatching {
+                        val plane = image.planes[0]
+                        val buffer = plane.buffer
+                        val pixelStride = plane.pixelStride
+                        val rowStride = plane.rowStride
+                        val rowPadding = rowStride - pixelStride * captureWidth
+
+                        val padded = Bitmap.createBitmap(
+                            captureWidth + rowPadding / pixelStride,
+                            captureHeight,
+                            Bitmap.Config.ARGB_8888
+                        )
+                        padded.copyPixelsFromBuffer(buffer)
+                        if (padded.width == captureWidth) {
+                            padded
+                        } else {
+                            val cropped = Bitmap.createBitmap(padded, 0, 0, captureWidth, captureHeight)
+                            padded.recycle()
+                            cropped
+                        }
+                    }.getOrNull()
+                    image.close()
+
+                    if (cont.isActive) {
+                        cont.resume(bmp)
                     }
-                }.getOrNull()
-                image.close()
-                if (cont.isActive) {
-                    cont.resume(bmp)
+                }
+
+                reader.setOnImageAvailableListener(listener, mainHandler)
+                // Attach surface ONLY for this single frame capture
+                vd.surface = reader.surface
+
+                cont.invokeOnCancellation {
+                    runCatching { reader.setOnImageAvailableListener(null, null) }
+                    pauseIdleResources()
                 }
             }
-            reader.setOnImageAvailableListener(listener, mainHandler)
-            cont.invokeOnCancellation {
-                reader.setOnImageAvailableListener(null, null)
-            }
+        } finally {
+            // Immediately detach surface and free ImageReader buffers -> 0 idle GPU/RAM!
+            pauseIdleResources()
         } ?: return@withTimeoutOrNull null
 
         CapturedScreen(
@@ -135,19 +151,29 @@ class ScreenCapturer(
         )
     }
 
+    /**
+     * Detaches the VirtualDisplay surface and closes any active ImageReader immediately.
+     * Called after every single capture and when the screen turns off.
+     */
+    fun pauseIdleResources() {
+        runCatching { virtualDisplay?.surface = null }
+        val r = activeReader
+        activeReader = null
+        runCatching { r?.setOnImageAvailableListener(null, null) }
+        runCatching { r?.close() }
+    }
+
     fun release() {
         releaseInternal(stopProjection = true)
     }
 
     private fun releaseInternal(stopProjection: Boolean) {
-        runCatching { imageReader?.setOnImageAvailableListener(null, null) }
+        pauseIdleResources()
         runCatching { virtualDisplay?.release() }
-        runCatching { imageReader?.close() }
         runCatching { mediaProjection.unregisterCallback(projectionCallback) }
         if (stopProjection) {
             runCatching { mediaProjection.stop() }
         }
         virtualDisplay = null
-        imageReader = null
     }
 }

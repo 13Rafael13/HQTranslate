@@ -19,7 +19,7 @@ android {
             useSupportLibrary = true
         }
         ndk {
-            abiFilters += listOf("arm64-v8a", "armeabi-v7a")
+            abiFilters += listOf("arm64-v8a")
         }
     }
 
@@ -77,10 +77,14 @@ dependencies {
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-play-services:1.8.1")
 
-    // On-device OCR (lightweight, works offline on 4GB RAM devices)
-    implementation("com.google.mlkit:text-recognition:16.0.1")
+    // Ideia 1 + Ideia 8: Shared Play Services ML Kit OCR (Latin, JA, KO) & Language ID
+    // Keeps APK tiny & shares memory/models via Google Play Services
+    implementation("com.google.android.gms:play-services-mlkit-text-recognition:19.0.1")
+    implementation("com.google.android.gms:play-services-mlkit-text-recognition-japanese:16.0.1")
+    implementation("com.google.android.gms:play-services-mlkit-text-recognition-korean:16.0.1")
+    implementation("com.google.android.gms:play-services-mlkit-language-id:17.0.0")
 
-    // Stage 1: Fast offline neural translator (EN -> PT, ~50MB RAM)
+    // Stage 1: Fast offline neural translator (EN/ES/JA/KO -> PT, ~50MB RAM)
     implementation("com.google.mlkit:translate:17.0.3")
 
     testImplementation("junit:junit:4.13.2")

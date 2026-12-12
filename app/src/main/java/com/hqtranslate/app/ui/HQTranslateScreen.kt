@@ -3,6 +3,9 @@ package com.hqtranslate.app.ui
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -15,7 +18,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
-import androidx.compose.material.icons.filled.AutoAwesome
+import androidx.compose.material.icons.filled.Apps
 import androidx.compose.material.icons.filled.Book
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.History
@@ -23,6 +26,7 @@ import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.Memory
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Stop
+import androidx.compose.material.icons.filled.Translate
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
@@ -30,6 +34,7 @@ import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -55,14 +60,18 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.hqtranslate.app.HQTranslateApp
 import com.hqtranslate.app.core.DetectedComicMode
 import com.hqtranslate.app.core.ReadingModePreference
+import com.hqtranslate.app.core.ScanZone
+import com.hqtranslate.app.core.SourceLanguageMode
 import com.hqtranslate.app.data.GenderHint
 import com.hqtranslate.app.data.GlossaryEntry
+import com.hqtranslate.app.data.ReaderAppProfile
 import com.hqtranslate.app.overlay.ScreenTranslatorService
 import kotlinx.coroutines.launch
 import java.util.UUID
@@ -83,6 +92,7 @@ fun HQTranslateAppUi(
     app: HQTranslateApp,
     hasOverlayPermission: () -> Boolean,
     onRequestOverlayPermission: () -> Unit,
+    onRequestUsageStatsPermission: () -> Unit,
     onStartFloatingService: () -> Unit,
     onStopFloatingService: () -> Unit
 ) {
@@ -141,6 +151,7 @@ fun HQTranslateAppUi(
                         app = app,
                         hasOverlayPermission = hasOverlayPermission,
                         onRequestOverlayPermission = onRequestOverlayPermission,
+                        onRequestUsageStatsPermission = onRequestUsageStatsPermission,
                         onStartFloatingService = onStartFloatingService,
                         onStopFloatingService = onStopFloatingService
                     )
@@ -152,26 +163,52 @@ fun HQTranslateAppUi(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun DashboardTab(
     app: HQTranslateApp,
     hasOverlayPermission: () -> Boolean,
     onRequestOverlayPermission: () -> Unit,
+    onRequestUsageStatsPermission: () -> Unit,
     onStartFloatingService: () -> Unit,
     onStopFloatingService: () -> Unit
 ) {
     val settings by app.preferences.settings.collectAsState()
     val ram by app.ramManager.telemetry.collectAsState()
     val isRunning by ScreenTranslatorService.isRunning.collectAsState()
+    val phraseCacheCount by app.phraseCache.entryCount.collectAsState()
+    val readerProfiles by app.readerProfiles.profiles.collectAsState()
     val scope = rememberCoroutineScope()
 
-    var mlKitDownloaded by remember { mutableStateOf<Boolean?>(null) }
-    var downloadingMlKit by remember { mutableStateOf(false) }
+    var downloadedModels by remember { mutableStateOf<Map<String, Boolean>>(emptyMap()) }
+    var downloadingModels by remember { mutableStateOf<Set<String>>(emptySet()) }
+
+    val selectedExtraLangCode = settings.sourceLanguageMode.code?.takeIf { it != "en" }
 
     LaunchedEffect(Unit) {
-        mlKitDownloaded = app.fastTranslator.isModelDownloaded()
+        val enReady = app.fastTranslator.isModelDownloaded("en")
+        downloadedModels = downloadedModels + ("en" to enReady)
         app.ramManager.refreshTelemetry()
     }
+
+    LaunchedEffect(selectedExtraLangCode) {
+        if (selectedExtraLangCode != null && !downloadedModels.containsKey(selectedExtraLangCode)) {
+            val ready = app.fastTranslator.isModelDownloaded(selectedExtraLangCode)
+            downloadedModels = downloadedModels + (selectedExtraLangCode to ready)
+        }
+    }
+
+    fun downloadLanguageModel(code: String) {
+        if (code in downloadingModels) return
+        downloadingModels = downloadingModels + code
+        scope.launch {
+            val ok = app.fastTranslator.ensureModelDownloaded(code)
+            downloadedModels = downloadedModels + (code to ok)
+            downloadingModels = downloadingModels - code
+        }
+    }
+
+    val hasUsagePermission = app.readerProfiles.hasUsageStatsPermission()
 
     LazyColumn(
         modifier = Modifier
@@ -179,7 +216,7 @@ private fun DashboardTab(
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        // 1) Main floating button control
+        // 1) Main floating button control (Ideia 1, Ideia 2, Ideia 6 & 7 tips)
         item {
             Card(
                 colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
@@ -225,11 +262,138 @@ private fun DashboardTab(
                         Spacer(Modifier.width(8.dp))
                         Text(if (isRunning) "Parar Botão Lateral" else "Ativar Botão Lateral")
                     }
+
+                    Spacer(Modifier.height(12.dp))
+                    HorizontalDivider(color = Color(0xFF283049))
+                    Spacer(Modifier.height(10.dp))
+
+                    SettingToggleRow(
+                        title = "Botão semi-transparente quando ocioso",
+                        subtitle = "Reduz a opacidade após alguns segundos para não atrapalhar a arte.",
+                        checked = settings.idleFadeSideButton,
+                        onCheckedChange = { enabled ->
+                            app.preferences.update { it.copy(idleFadeSideButton = enabled) }
+                        }
+                    )
+
+                    Spacer(Modifier.height(10.dp))
+
+                    SettingToggleRow(
+                        title = "Modo Lupa (arrastar no balão traduz só 1 fala)",
+                        subtitle = "Arraste o botão sobre um balão específico para traduzir apenas aquela fala.",
+                        checked = settings.enableTargetLupa,
+                        onCheckedChange = { enabled ->
+                            app.preferences.update { it.copy(enableTargetLupa = enabled) }
+                        }
+                    )
+
+                    Spacer(Modifier.height(10.dp))
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(MaterialTheme.colorScheme.surfaceVariant)
+                            .padding(10.dp)
+                    ) {
+                        Text(
+                            "Atalhos nos balões traduzidos",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                        Spacer(Modifier.height(2.dp))
+                        Text(
+                            "• Toque duplo: corrigir a fala e salvar termo no Glossário.\n• Segurar o balão: ouvir a pronúncia ou copiar o texto original.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = Color(0xFFC5CBE0)
+                        )
+                    }
                 }
             }
         }
 
-        // 2) Reading mode (Auto Cor vs P&B)
+        // 2) Ideia 8: Idioma de Entrada + pacotes offline
+        item {
+            Card(
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                shape = RoundedCornerShape(16.dp)
+            ) {
+                Column(modifier = Modifier.padding(16.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(
+                            Icons.Default.Translate,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            "Idioma de Entrada",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        "Escolha o idioma da HQ/Mangá ou use Auto para detectar inglês, espanhol, japonês ou coreano.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = Color(0xFFB4BBD2)
+                    )
+                    Spacer(Modifier.height(10.dp))
+
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        SourceLanguageMode.entries.forEach { mode ->
+                            val chipLabel = when (mode) {
+                                SourceLanguageMode.AUTO -> "Auto"
+                                SourceLanguageMode.EN -> "EN"
+                                SourceLanguageMode.ES -> "ES"
+                                SourceLanguageMode.JA -> "JA"
+                                SourceLanguageMode.KO -> "KO"
+                            }
+                            FilterChip(
+                                selected = settings.sourceLanguageMode == mode,
+                                onClick = {
+                                    app.preferences.update { it.copy(sourceLanguageMode = mode) }
+                                },
+                                label = { Text(chipLabel) }
+                            )
+                        }
+                    }
+
+                    Spacer(Modifier.height(10.dp))
+                    HorizontalDivider(color = Color(0xFF283049))
+                    Spacer(Modifier.height(10.dp))
+
+                    LanguagePackRow(
+                        label = "Pacote Offline Padrão (EN→PT)",
+                        isDownloaded = downloadedModels["en"],
+                        isDownloading = "en" in downloadingModels,
+                        onDownload = { downloadLanguageModel("en") }
+                    )
+
+                    if (selectedExtraLangCode != null) {
+                        Spacer(Modifier.height(10.dp))
+                        LanguagePackRow(
+                            label = "Pacote ${settings.sourceLanguageMode.labelPt} (${selectedExtraLangCode.uppercase()}→PT)",
+                            isDownloaded = downloadedModels[selectedExtraLangCode],
+                            isDownloading = selectedExtraLangCode in downloadingModels,
+                            onDownload = { downloadLanguageModel(selectedExtraLangCode) }
+                        )
+                    } else if (settings.sourceLanguageMode == SourceLanguageMode.AUTO) {
+                        Spacer(Modifier.height(6.dp))
+                        Text(
+                            "No modo Auto, selecione ES, JA ou KO acima caso queira pré-baixar outros pacotes offline.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = Color(0xFF8F97B3)
+                        )
+                    }
+                }
+            }
+        }
+
+        // 3) Reading mode (Auto Cor vs P&B)
         item {
             Card(
                 colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
@@ -275,7 +439,7 @@ private fun DashboardTab(
             }
         }
 
-        // 3) Stage 1 + Stage 2 + Ideia 4 (SFX Filter)
+        // 4) Recorte de área útil (Webtoon / ignorar bordas fixas)
         item {
             Card(
                 colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
@@ -283,98 +447,232 @@ private fun DashboardTab(
             ) {
                 Column(modifier = Modifier.padding(16.dp)) {
                     Text(
-                        "Tradução em 2 Estágios & Filtros",
+                        "Recorte de Área Útil (Webtoon / Bordas)",
                         style = MaterialTheme.typography.titleSmall,
                         fontWeight = FontWeight.Bold
                     )
-                    Spacer(Modifier.height(8.dp))
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        "Traduzir só uma parte deixa o OCR 2x mais rápido. Dica: segure o botão lateral para alternar rápido.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = Color(0xFFB4BBD2)
+                    )
+                    Spacer(Modifier.height(10.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        FilterChip(
+                            selected = settings.scanZone == ScanZone.FULL,
+                            onClick = { app.preferences.update { it.copy(scanZone = ScanZone.FULL) } },
+                            label = { Text("Tela inteira") }
+                        )
+                        FilterChip(
+                            selected = settings.scanZone == ScanZone.CENTER,
+                            onClick = { app.preferences.update { it.copy(scanZone = ScanZone.CENTER) } },
+                            label = { Text("Centro") }
+                        )
+                    }
+                    Spacer(Modifier.height(6.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        FilterChip(
+                            selected = settings.scanZone == ScanZone.TOP_HALF,
+                            onClick = { app.preferences.update { it.copy(scanZone = ScanZone.TOP_HALF) } },
+                            label = { Text("Metade cima") }
+                        )
+                        FilterChip(
+                            selected = settings.scanZone == ScanZone.BOTTOM_HALF,
+                            onClick = { app.preferences.update { it.copy(scanZone = ScanZone.BOTTOM_HALF) } },
+                            label = { Text("Metade baixo") }
+                        )
+                    }
+                    Spacer(Modifier.height(10.dp))
+                    Text(
+                        "Ignorar bordas fixas (topo/rodapé): ${settings.trimMarginPercent}%",
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                    Slider(
+                        value = settings.trimMarginPercent.toFloat(),
+                        onValueChange = { v ->
+                            app.preferences.update { it.copy(trimMarginPercent = v.toInt()) }
+                        },
+                        valueRange = 0f..20f,
+                        steps = 19
+                    )
+                }
+            }
+        }
 
-                    // Stage 1 offline translator status
+        // 5) Tradução & Otimizações (Ideia 3 Cache, Ideia 4 Grayscale OCR, Stage 2, SFX)
+        item {
+            Card(
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                shape = RoundedCornerShape(16.dp)
+            ) {
+                Column(modifier = Modifier.padding(16.dp)) {
+                    Text(
+                        "Tradução & Otimizações",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Bold
+                    )
+                    Spacer(Modifier.height(10.dp))
+
+                    // Ideia 4: High-contrast grayscale OCR
+                    SettingToggleRow(
+                        title = "OCR em Escala de Cinza de Alto Contraste",
+                        subtitle = "Realça o contraste antes do OCR para ler melhor mangás e balões apagados.",
+                        checked = settings.grayscaleOcr,
+                        onCheckedChange = { enabled ->
+                            app.preferences.update { it.copy(grayscaleOcr = enabled) }
+                        }
+                    )
+
+                    Spacer(Modifier.height(12.dp))
+
+                    // Ideia 3: Persistent Phrase Cache
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
-                            Text("Estágio 1: Tradutor Offline (EN→PT)", fontWeight = FontWeight.Medium)
+                            Text("Cache de Frases em Disco", fontWeight = FontWeight.Medium)
                             Text(
-                                when {
-                                    downloadingMlKit -> "Baixando pacote (~30 MB)..."
-                                    mlKitDownloaded == true -> "Pronto (100% offline, ~50 MB RAM)"
-                                    else -> "Necessário baixar 1x (~30 MB)"
-                                },
+                                "Reaproveita falas repetidas em 0 ms ($phraseCacheCount salvas).",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = Color(0xFFA0A7C0)
                             )
                         }
-                        if (mlKitDownloaded != true) {
-                            OutlinedButton(
-                                enabled = !downloadingMlKit,
-                                onClick = {
-                                    downloadingMlKit = true
-                                    scope.launch {
-                                        mlKitDownloaded = app.fastTranslator.ensureModelDownloaded()
-                                        downloadingMlKit = false
-                                    }
-                                }
-                            ) {
-                                Text("Baixar")
-                            }
+                        Spacer(Modifier.width(8.dp))
+                        OutlinedButton(
+                            onClick = { app.phraseCache.clear() },
+                            enabled = phraseCacheCount > 0,
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                        ) {
+                            Text("Limpar", style = MaterialTheme.typography.labelMedium)
                         }
+                        Spacer(Modifier.width(8.dp))
+                        Switch(
+                            checked = settings.enablePhraseCache,
+                            onCheckedChange = { enabled ->
+                                app.preferences.update { it.copy(enablePhraseCache = enabled) }
+                            }
+                        )
                     }
 
                     Spacer(Modifier.height(12.dp))
 
                     // Stage 2 toggle
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text("Estágio 2: Revisor Leve de HQ", fontWeight = FontWeight.Medium)
-                            Text(
-                                "Ajusta falas robóticas usando contexto + glossário sem pesar na RAM.",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = Color(0xFFA0A7C0)
-                            )
+                    SettingToggleRow(
+                        title = "Estágio 2: Revisor Leve de HQ",
+                        subtitle = "Ajusta falas robóticas usando contexto + glossário sem pesar na RAM.",
+                        checked = settings.enableStage2Revisor,
+                        onCheckedChange = { enabled ->
+                            app.preferences.update { it.copy(enableStage2Revisor = enabled) }
                         }
-                        Switch(
-                            checked = settings.enableStage2Revisor,
-                            onCheckedChange = { enabled ->
-                                app.preferences.update { it.copy(enableStage2Revisor = enabled) }
-                            }
-                        )
-                    }
+                    )
 
                     Spacer(Modifier.height(12.dp))
 
-                    // Ideia 4: SFX Filter toggle
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text("Filtro de Onomatopeias (SFX)", fontWeight = FontWeight.Medium)
-                            Text(
-                                "Ignora sons soltos (BOOM, CRACK, WHOOSH) para não poluir a arte.",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = Color(0xFFA0A7C0)
-                            )
+                    // SFX Filter toggle
+                    SettingToggleRow(
+                        title = "Filtro de Onomatopeias (SFX)",
+                        subtitle = "Ignora sons soltos (BOOM, CRACK, WHOOSH) para não poluir a arte.",
+                        checked = settings.filterSfx,
+                        onCheckedChange = { enabled ->
+                            app.preferences.update { it.copy(filterSfx = enabled) }
                         }
-                        Switch(
-                            checked = settings.filterSfx,
-                            onCheckedChange = { enabled ->
-                                app.preferences.update { it.copy(filterSfx = enabled) }
-                            }
+                    )
+                }
+            }
+        }
+
+        // 6) Ideia 9: Perfis por Aplicativo de Leitura
+        item {
+            Card(
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                shape = RoundedCornerShape(16.dp)
+            ) {
+                Column(modifier = Modifier.padding(16.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(
+                            Icons.Default.Apps,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary
                         )
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            "Perfis por Aplicativo de Leitura",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                    Spacer(Modifier.height(8.dp))
+
+                    SettingToggleRow(
+                        title = "Detectar app leitor automaticamente",
+                        subtitle = "Aplica modo de leitura e área útil salvos conforme o app aberto.",
+                        checked = settings.enableAutoReaderProfile,
+                        onCheckedChange = { enabled ->
+                            app.preferences.update { it.copy(enableAutoReaderProfile = enabled) }
+                        }
+                    )
+
+                    if (!hasUsagePermission) {
+                        Spacer(Modifier.height(10.dp))
+                        OutlinedButton(
+                            onClick = onRequestUsageStatsPermission,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text("Permitir detecção de app leitor")
+                        }
+                    } else {
+                        Spacer(Modifier.height(6.dp))
+                        Text(
+                            "Permissão de acesso de uso ativa",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.secondary
+                        )
+                    }
+
+                    if (readerProfiles.isNotEmpty()) {
+                        Spacer(Modifier.height(10.dp))
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(MaterialTheme.colorScheme.surfaceVariant)
+                                .padding(10.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Text(
+                                "Perfis salvos (${readerProfiles.size})",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                color = Color(0xFFB4BBD2)
+                            )
+                            readerProfiles.take(8).forEach { profile ->
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        profile.displayName,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        fontWeight = FontWeight.Medium
+                                    )
+                                    Text(
+                                        formatReaderProfileSummary(profile),
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.secondary
+                                    )
+                                }
+                            }
+                        }
                     }
                 }
             }
         }
 
-        // 4) Ideia 6: Smart 4GB RAM Manager card
+        // 7) Smart 4GB RAM Manager card
         item {
             Card(
                 colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
@@ -427,6 +725,83 @@ private fun DashboardTab(
             }
         }
     }
+}
+
+@Composable
+private fun SettingToggleRow(
+    title: String,
+    subtitle: String,
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween
+    ) {
+        Column(modifier = Modifier.weight(1f)) {
+            Text(title, fontWeight = FontWeight.Medium)
+            Text(
+                subtitle,
+                style = MaterialTheme.typography.bodySmall,
+                color = Color(0xFFA0A7C0)
+            )
+        }
+        Spacer(Modifier.width(8.dp))
+        Switch(checked = checked, onCheckedChange = onCheckedChange)
+    }
+}
+
+@Composable
+private fun LanguagePackRow(
+    label: String,
+    isDownloaded: Boolean?,
+    isDownloading: Boolean,
+    onDownload: () -> Unit
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween
+    ) {
+        Column(modifier = Modifier.weight(1f)) {
+            Text(label, fontWeight = FontWeight.Medium, style = MaterialTheme.typography.bodyMedium)
+            Text(
+                when {
+                    isDownloading -> "Baixando pacote (~30 MB)..."
+                    isDownloaded == true -> "Pronto (100% offline, ~50 MB RAM)"
+                    isDownloaded == false -> "Necessário baixar 1x (~30 MB)"
+                    else -> "Verificando pacote..."
+                },
+                style = MaterialTheme.typography.bodySmall,
+                color = if (isDownloaded == true) MaterialTheme.colorScheme.secondary else Color(0xFFA0A7C0)
+            )
+        }
+        if (isDownloaded != true) {
+            Spacer(Modifier.width(8.dp))
+            OutlinedButton(
+                enabled = !isDownloading,
+                onClick = onDownload,
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+            ) {
+                Text(if (isDownloading) "Baixando..." else "Baixar")
+            }
+        }
+    }
+}
+
+private fun formatReaderProfileSummary(profile: ReaderAppProfile): String {
+    val modeLabel = when (profile.readingMode) {
+        ReadingModePreference.AUTO -> "Auto"
+        ReadingModePreference.MANGA_RTL -> "Mangá ←"
+        ReadingModePreference.WESTERN_LTR -> "HQ →"
+    }
+    val zoneLabel = if (profile.scanZone == ScanZone.FULL) {
+        ""
+    } else {
+        " + ${profile.scanZone.shortBadge.ifBlank { profile.scanZone.labelPt }}"
+    }
+    return "$modeLabel$zoneLabel"
 }
 
 @Composable
@@ -635,7 +1010,7 @@ private fun MemoryHistoryTab(app: HQTranslateApp) {
 
         if (history.isEmpty()) {
             Text(
-                "Nenhuma fala traduzida ainda. Quando você traduzir uma página, o original em inglês e o ajuste da IA aparecerão aqui.",
+                "Nenhuma fala traduzida ainda. Quando você traduzir uma página, o texto original e o ajuste da IA aparecerão aqui.",
                 color = Color(0xFFA0A7C0)
             )
         } else {
@@ -654,7 +1029,7 @@ private fun MemoryHistoryTab(app: HQTranslateApp) {
                             )
                             Spacer(Modifier.height(4.dp))
                             Text(
-                                "EN: ${item.originalEn}",
+                                "Original: ${item.originalEn}",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = Color(0xFFA0A7C0)
                             )

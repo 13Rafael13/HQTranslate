@@ -15,8 +15,11 @@ import kotlin.math.abs
 /**
  * Compact edge-docked floating side button ("botão do lado").
  * - Single tap: Translate current screen (or instantly restore from dHash cache if screen didn't change)
- * - Drag up/down: Move along screen edge to stay out of the way of comic panels
- * - Long press: Toggle quick mode (Auto / Mangá / HQ) or dismiss
+ * - Drag along edge: Move up/down to stay out of the way of comic panels
+ * - Drag into screen interior (Ideia 2 - Lupa/Alvo): Turns into a crosshair target ("◎") and releasing
+ *   translates ONLY the bubble underneath the button, then snaps back to the nearest edge
+ * - Idle fade & tuck (Ideia 1): Smoothly fades to semi-transparent and scales down after 3s of inactivity
+ * - Long press: Cycle active scan zone (Full / Top Half / Bottom Half / Center)
  */
 @SuppressLint("ViewConstructor")
 class SideFloatingButton(
@@ -24,20 +27,44 @@ class SideFloatingButton(
     private val onTapTranslate: () -> Unit,
     private val onLongPressMenu: () -> Unit,
     private val onDragged: (deltaX: Int, deltaY: Int) -> Unit,
-    private val onDragFinished: () -> Unit
+    private val onDragFinished: () -> Unit,
+    private val onDropTargetLupa: (rawX: Float, rawY: Float) -> Unit = { _, _ -> }
 ) : View(context) {
 
     var isBusy: Boolean = false
         set(value) {
             field = value
+            if (value) {
+                wakeUpAndCancelIdleFade()
+            } else {
+                scheduleIdleFade()
+            }
             invalidate()
         }
 
     var isMaskVisible: Boolean = false
         set(value) {
             field = value
+            if (value) {
+                wakeUpAndCancelIdleFade()
+            } else {
+                scheduleIdleFade()
+            }
             invalidate()
         }
+
+    var idleFadeEnabled: Boolean = true
+        set(value) {
+            if (field == value) return
+            field = value
+            if (value) {
+                scheduleIdleFade()
+            } else {
+                wakeUpAndCancelIdleFade()
+            }
+        }
+
+    var targetLupaEnabled: Boolean = true
 
     private val touchSlop = ViewConfiguration.get(context).scaledTouchSlop
     private var initialRawX = 0f
@@ -45,6 +72,7 @@ class SideFloatingButton(
     private var lastRawX = 0f
     private var lastRawY = 0f
     private var isDragging = false
+    private var isInTargetZone = false
     private var longPressTriggered = false
 
     private val longPressRunnable = Runnable {
@@ -53,6 +81,20 @@ class SideFloatingButton(
             onLongPressMenu()
         }
     }
+
+    private val idleFadeRunnable = Runnable {
+        if (canIdleFade()) {
+            animate()
+                .alpha(IDLE_ALPHA)
+                .scaleX(IDLE_SCALE)
+                .scaleY(IDLE_SCALE)
+                .setDuration(IDLE_ANIM_MS)
+                .start()
+        }
+    }
+
+    // Pre-allocated drawing objects (zero allocations in onDraw)
+    private val drawRect = RectF()
 
     private val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.FILL
@@ -64,46 +106,111 @@ class SideFloatingButton(
         strokeWidth = 3f
     }
 
+    private val targetRingPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.argb(230, 34, 211, 238) // crisp cyan
+        style = Paint.Style.STROKE
+        strokeWidth = 4f
+    }
+
     private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.WHITE
         textAlign = Paint.Align.CENTER
         typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
     }
 
+    private fun canIdleFade(): Boolean {
+        return idleFadeEnabled && !isBusy && !isDragging && !isMaskVisible
+    }
+
+    private fun wakeUpAndCancelIdleFade() {
+        removeCallbacks(idleFadeRunnable)
+        animate().cancel()
+        alpha = 1f
+        scaleX = 1f
+        scaleY = 1f
+    }
+
+    private fun scheduleIdleFade() {
+        removeCallbacks(idleFadeRunnable)
+        if (canIdleFade()) {
+            postDelayed(idleFadeRunnable, IDLE_DELAY_MS)
+        } else {
+            animate().cancel()
+            alpha = 1f
+            scaleX = 1f
+            scaleY = 1f
+        }
+    }
+
+    override fun onAttachedToWindow() {
+        super.onAttachedToWindow()
+        scheduleIdleFade()
+    }
+
+    override fun onDetachedFromWindow() {
+        removeCallbacks(idleFadeRunnable)
+        removeCallbacks(longPressRunnable)
+        animate().cancel()
+        super.onDetachedFromWindow()
+    }
+
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
-        val rect = RectF(4f, 4f, width - 4f, height - 4f)
+        drawRect.set(4f, 4f, width - 4f, height - 4f)
         val radius = width / 2f
+
+        if (isInTargetZone && targetLupaEnabled) {
+            // Ideia 2: Crisp target/crosshair mode ("◎" in amber/cyan)
+            bgPaint.color = Color.argb(228, 12, 26, 44)
+            canvas.drawRoundRect(drawRect, radius, radius, bgPaint)
+            canvas.drawRoundRect(drawRect, radius, radius, targetRingPaint)
+
+            textPaint.color = Color.rgb(251, 191, 36) // vivid amber
+            textPaint.textSize = width * 0.54f
+            val baseline = height / 2f - (textPaint.descent() + textPaint.ascent()) / 2f
+            canvas.drawText("◎", width / 2f, baseline, textPaint)
+            return
+        }
 
         bgPaint.color = when {
             isBusy -> Color.argb(235, 255, 160, 0)
             isMaskVisible -> Color.argb(235, 46, 184, 114)
             else -> Color.argb(215, 108, 99, 255)
         }
-        canvas.drawRoundRect(rect, radius, radius, bgPaint)
-        canvas.drawRoundRect(rect, radius, radius, strokePaint)
+        canvas.drawRoundRect(drawRect, radius, radius, bgPaint)
+        canvas.drawRoundRect(drawRect, radius, radius, strokePaint)
 
         val label = when {
             isBusy -> "..."
             isMaskVisible -> "✕"
             else -> "HQ"
         }
+        textPaint.color = Color.WHITE
         textPaint.textSize = width * 0.34f
         val baseline = height / 2f - (textPaint.descent() + textPaint.ascent()) / 2f
         canvas.drawText(label, width / 2f, baseline, textPaint)
+    }
+
+    private fun isInteriorTargetZone(rawX: Float): Boolean {
+        if (!targetLupaEnabled) return false
+        val screenW = resources.displayMetrics.widthPixels.coerceAtLeast(1)
+        val edgeMargin = screenW * INTERIOR_MARGIN_FRACTION
+        return rawX > edgeMargin && rawX < (screenW - edgeMargin)
     }
 
     @SuppressLint("ClickableViewAccessibility")
     override fun onTouchEvent(event: MotionEvent): Boolean {
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
+                wakeUpAndCancelIdleFade()
                 initialRawX = event.rawX
                 initialRawY = event.rawY
                 lastRawX = event.rawX
                 lastRawY = event.rawY
                 isDragging = false
+                isInTargetZone = false
                 longPressTriggered = false
-                postDelayed(longPressRunnable, 550L)
+                postDelayed(longPressRunnable, LONG_PRESS_MS)
                 return true
             }
 
@@ -120,20 +227,55 @@ class SideFloatingButton(
                     lastRawX = event.rawX
                     lastRawY = event.rawY
                     onDragged(dx, dy)
+
+                    val nowInTarget = isInteriorTargetZone(event.rawX)
+                    if (nowInTarget != isInTargetZone) {
+                        isInTargetZone = nowInTarget
+                        invalidate()
+                    }
                 }
                 return true
             }
 
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                 removeCallbacks(longPressRunnable)
-                if (isDragging) {
-                    onDragFinished()
-                } else if (!longPressTriggered) {
-                    onTapTranslate()
+                val wasDragging = isDragging
+                val droppedInTarget =
+                    wasDragging && isInTargetZone && targetLupaEnabled && event.actionMasked == MotionEvent.ACTION_UP
+                val dropX = event.rawX
+                val dropY = event.rawY
+
+                isDragging = false
+                if (isInTargetZone) {
+                    isInTargetZone = false
+                    invalidate()
                 }
+
+                when {
+                    droppedInTarget -> {
+                        onDragFinished()
+                        onDropTargetLupa(dropX, dropY)
+                    }
+                    wasDragging -> {
+                        onDragFinished()
+                    }
+                    !longPressTriggered && event.actionMasked == MotionEvent.ACTION_UP -> {
+                        onTapTranslate()
+                    }
+                }
+                scheduleIdleFade()
                 return true
             }
         }
         return super.onTouchEvent(event)
+    }
+
+    companion object {
+        private const val IDLE_DELAY_MS = 3000L
+        private const val IDLE_ANIM_MS = 240L
+        private const val IDLE_ALPHA = 0.30f
+        private const val IDLE_SCALE = 0.86f
+        private const val LONG_PRESS_MS = 550L
+        private const val INTERIOR_MARGIN_FRACTION = 0.20f
     }
 }

@@ -32,9 +32,14 @@ class ContextMemory(
     private val screenCache = ArrayDeque<ScreenTranslationResult>()
 
     @Synchronized
-    fun findCachedScreen(screenHash: Long, maxDistance: Int = 5): ScreenTranslationResult? {
+    fun findCachedScreen(
+        screenHash: Long,
+        scanZone: com.hqtranslate.app.core.ScanZone = com.hqtranslate.app.core.ScanZone.FULL,
+        maxDistance: Int = 5
+    ): ScreenTranslationResult? {
         return screenCache.lastOrNull { cached ->
-            ImageAnalysis.areScreensSame(cached.screenHash, screenHash, maxDistance)
+            cached.scanZone == scanZone &&
+                ImageAnalysis.areScreensSame(cached.screenHash, screenHash, maxDistance)
         }
     }
 
@@ -42,7 +47,8 @@ class ContextMemory(
     fun putCachedScreen(result: ScreenTranslationResult) {
         // Replace existing similar screen entry if present
         val existingIndex = screenCache.indexOfFirst {
-            ImageAnalysis.areScreensSame(it.screenHash, result.screenHash, maxDistance = 4)
+            it.scanZone == result.scanZone &&
+                ImageAnalysis.areScreensSame(it.screenHash, result.screenHash, maxDistance = 4)
         }
         if (existingIndex >= 0) {
             screenCache.removeAt(existingIndex)

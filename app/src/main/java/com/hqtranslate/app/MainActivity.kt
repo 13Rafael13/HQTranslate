@@ -14,6 +14,9 @@ import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.setValue
 import androidx.core.content.ContextCompat
 import com.hqtranslate.app.overlay.ScreenTranslatorService
 import com.hqtranslate.app.ui.HQTranslateAppUi
@@ -21,6 +24,7 @@ import com.hqtranslate.app.ui.HQTranslateAppUi
 class MainActivity : ComponentActivity() {
 
     private lateinit var app: HQTranslateApp
+    private var permissionRefreshTick by mutableIntStateOf(0)
 
     private val mediaProjectionLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
@@ -53,9 +57,10 @@ class MainActivity : ComponentActivity() {
         }
 
         setContent {
+            val refreshTick = permissionRefreshTick
             HQTranslateAppUi(
                 app = app,
-                hasOverlayPermission = { Settings.canDrawOverlays(this) },
+                hasOverlayPermission = { refreshTick >= 0 && Settings.canDrawOverlays(this) },
                 onRequestOverlayPermission = {
                     val intent = Intent(
                         Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
@@ -63,6 +68,7 @@ class MainActivity : ComponentActivity() {
                     )
                     startActivity(intent)
                 },
+                onRequestUsageStatsPermission = { openUsageStatsSettings() },
                 onStartFloatingService = { startCapturePermissionFlow() },
                 onStopFloatingService = {
                     val stopIntent = Intent(this, ScreenTranslatorService::class.java).apply {
@@ -76,7 +82,26 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        permissionRefreshTick++
         app.ramManager.refreshTelemetry()
+    }
+
+    private fun openUsageStatsSettings() {
+        runCatching {
+            val intent = Intent(
+                Settings.ACTION_USAGE_ACCESS_SETTINGS,
+                Uri.parse("package:$packageName")
+            )
+            startActivity(intent)
+        }.recoverCatching {
+            startActivity(Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS))
+        }.onFailure {
+            Toast.makeText(
+                this,
+                "Não foi possível abrir o Acesso de Uso. Ative manualmente em Configurações > Acesso especial.",
+                Toast.LENGTH_LONG
+            ).show()
+        }
     }
 
     private fun startCapturePermissionFlow() {

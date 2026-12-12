@@ -4,6 +4,8 @@ import android.app.Application
 import com.hqtranslate.app.core.ComicOcrEngine
 import com.hqtranslate.app.data.AppPreferences
 import com.hqtranslate.app.data.GlossaryRepository
+import com.hqtranslate.app.data.PhraseCacheRepository
+import com.hqtranslate.app.data.ReaderProfileRepository
 import com.hqtranslate.app.memory.RamManager
 import com.hqtranslate.app.translation.ContextMemory
 import com.hqtranslate.app.translation.FastOfflineTranslator
@@ -17,6 +19,8 @@ class HQTranslateApp : Application() {
 
     val preferences: AppPreferences by lazy { AppPreferences(this) }
     val glossaryRepository: GlossaryRepository by lazy { GlossaryRepository(this) }
+    val phraseCache: PhraseCacheRepository by lazy { PhraseCacheRepository(this) }
+    val readerProfiles: ReaderProfileRepository by lazy { ReaderProfileRepository(this) }
     val contextMemory: ContextMemory by lazy { ContextMemory() }
     val ocrEngine: ComicOcrEngine by lazy { ComicOcrEngine() }
     val fastTranslator: FastOfflineTranslator by lazy { FastOfflineTranslator() }

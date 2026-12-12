@@ -6,6 +6,7 @@ import android.graphics.Rect
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.sqrt
 
 /**
  * Pure-logic utilities for:
@@ -142,13 +143,12 @@ object ImageAnalysis {
                 val top = r * cellH
                 var transitions = 0
                 var samples = 0
-                var prevLuma = -1
 
                 val strideX = max(2, cellW / 12)
                 val strideY = max(2, cellH / 8)
                 var y = top + strideY / 2
                 while (y < min(height, top + cellH)) {
-                    prevLuma = -1
+                    var prevLuma = -1
                     var x = left + strideX / 2
                     while (x < min(width, left + cellW)) {
                         val luma = luminance(bitmap.getPixel(x, y))
@@ -263,12 +263,33 @@ object ImageAnalysis {
     data class BubbleColors(
         val backgroundColor: Int,
         val textColor: Int,
-        val isNarrationBox: Boolean
+        val isNarrationBox: Boolean,
+        val isFloatingOnArt: Boolean = false
     )
 
     /**
+     * Ideia 5: Pure JVM-testable luminance standard deviation of border samples.
+     * High spread (> 34f) means detailed comic artwork/lines sit directly behind the text
+     * rather than a uniform speech bubble interior.
+     */
+    internal fun computeLumaSpread(lumas: IntArray): Float {
+        if (lumas.size <= 1) return 0f
+        var sum = 0.0
+        for (v in lumas) {
+            sum += v
+        }
+        val mean = sum / lumas.size
+        var sqDiffSum = 0.0
+        for (v in lumas) {
+            val diff = v - mean
+            sqDiffSum += diff * diff
+        }
+        return sqrt(sqDiffSum / lumas.size).toFloat()
+    }
+
+    /**
      * Samples pixels along the border of the text bounding box to match the bubble's true background
-     * (white speech bubble, dark dramatic bubble, or tinted narration box).
+     * (white speech bubble, dark dramatic bubble, tinted narration box, or floating text over art).
      */
     fun sampleBubbleColors(bitmap: Bitmap, bounds: Rect): BubbleColors {
         val left = (bounds.left - 4).coerceIn(0, bitmap.width - 1)
@@ -287,6 +308,18 @@ object ImageAnalysis {
             samples.add(bitmap.getPixel(right, y))
         }
 
+        // Ideia 5: Detect floating text over textured artwork via border luminance spread
+        val lumas = IntArray(samples.size) { luminance(samples[it]) }
+        val spread = computeLumaSpread(lumas)
+        if (spread > 34f) {
+            return BubbleColors(
+                backgroundColor = Color.argb(228, 18, 20, 28),
+                textColor = Color.rgb(248, 248, 252),
+                isNarrationBox = false,
+                isFloatingOnArt = true
+            )
+        }
+
         // Pick median-luminance pixel as representative background (ignores dark ink strokes)
         val sorted = samples.sortedBy { luminance(it) }
         val bg = sorted[(sorted.size * 0.7f).toInt().coerceIn(0, sorted.lastIndex)]
@@ -300,8 +333,141 @@ object ImageAnalysis {
         return BubbleColors(
             backgroundColor = Color.argb(242, Color.red(bg), Color.green(bg), Color.blue(bg)),
             textColor = textColor,
-            isNarrationBox = isTinted
+            isNarrationBox = isTinted,
+            isFloatingOnArt = false
         )
+    }
+
+    /**
+     * Ideia 4: Pure JVM-testable linear contrast stretching of a single luminance value (0..255)
+     * from minLuma..maxLuma into 0..255.
+     */
+    internal fun stretchContrastLuma(luma: Int, minLuma: Int, maxLuma: Int): Int {
+        val clamped = luma.coerceIn(0, 255)
+        val range = maxLuma - minLuma
+        if (range <= 0) return clamped
+        return (((clamped - minLuma) * 255) / range).coerceIn(0, 255)
+    }
+
+    /**
+     * Ideia 4: Converts RGBA pixels into a compact NV21 YUV byte array (1.5 bytes/pixel vs 4 bytes/pixel)
+     * with neutral UV = 128 and a contrast-stretched Y luma plane for sharper, lower-RAM OCR.
+     */
+    fun toHighContrastGrayscaleNv21(bitmap: Bitmap): ByteArray {
+        val width = bitmap.width
+        val height = bitmap.height
+        if (width <= 0 || height <= 0) return ByteArray(0)
+
+        val ySize = width * height
+        val uvSize = ((width + 1) / 2) * 2 * ((height + 1) / 2)
+        val nv21 = ByteArray(ySize + uvSize)
+        nv21.fill(128.toByte(), ySize, nv21.size)
+
+        val rowPixels = IntArray(width)
+        val histogram = IntArray(256)
+
+        for (y in 0 until height) {
+            bitmap.getPixels(rowPixels, 0, width, 0, y, width, 1)
+            val rowOffset = y * width
+            for (x in 0 until width) {
+                val luma = luminance(rowPixels[x])
+                nv21[rowOffset + x] = luma.toByte()
+                histogram[luma]++
+            }
+        }
+
+        // 2nd..98th percentile bounds ignore isolated pure-black/white artifacts on scanned pages
+        val lowThreshold = (ySize * 0.02f).toInt()
+        val highThreshold = (ySize * 0.98f).toInt().coerceAtLeast(lowThreshold + 1)
+
+        var cumulative = 0
+        var minLuma = 0
+        for (i in 0..255) {
+            cumulative += histogram[i]
+            if (cumulative > lowThreshold) {
+                minLuma = i
+                break
+            }
+        }
+
+        cumulative = 0
+        var maxLuma = 255
+        for (i in 0..255) {
+            cumulative += histogram[i]
+            if (cumulative >= highThreshold) {
+                maxLuma = i
+                break
+            }
+        }
+
+        if (maxLuma - minLuma >= 24 && (minLuma > 4 || maxLuma < 251)) {
+            val lut = ByteArray(256) { idx ->
+                stretchContrastLuma(idx, minLuma, maxLuma).toByte()
+            }
+            for (i in 0 until ySize) {
+                nv21[i] = lut[nv21[i].toInt() and 0xFF]
+            }
+        }
+
+        return nv21
+    }
+
+    /**
+     * Ideia 2 (Lupa / Alvo de 1 balão):
+     * Computes (left, top, right, bottom) centered on (centerX, centerY), covering ~55% of width
+     * and ~26% of height, clamped inside (0..width, 0..height).
+     */
+    fun computeTargetLupaCropBounds(
+        width: Int,
+        height: Int,
+        centerX: Int,
+        centerY: Int
+    ): IntArray {
+        val safeW = width.coerceAtLeast(1)
+        val safeH = height.coerceAtLeast(1)
+        val cropW = (safeW * 0.55f).toInt().coerceIn(1, safeW)
+        val cropH = (safeH * 0.26f).toInt().coerceIn(1, safeH)
+
+        val left = (centerX - cropW / 2).coerceIn(0, safeW - cropW)
+        val top = (centerY - cropH / 2).coerceIn(0, safeH - cropH)
+        return intArrayOf(left, top, left + cropW, top + cropH)
+    }
+
+    /**
+     * Ideia 3: Computes the active crop area (left, top, right, bottom) for the selected ScanZone
+     * and vertical fixed-bar margin trim (0..20%).
+     * Returned as IntArray(4) so unit tests run cleanly on JVM without Android Rect stubs.
+     */
+    fun computeScanCropBounds(
+        width: Int,
+        height: Int,
+        scanZone: ScanZone,
+        trimMarginPercent: Int
+    ): IntArray {
+        val safeW = width.coerceAtLeast(16)
+        val safeH = height.coerceAtLeast(16)
+        val marginFrac = (trimMarginPercent.coerceIn(0, 20)) / 100f
+
+        val baseTop = (safeH * marginFrac).toInt()
+        val baseBottom = (safeH * (1f - marginFrac)).toInt().coerceAtLeast(baseTop + 16)
+        val usableH = (baseBottom - baseTop).coerceAtLeast(16)
+
+        val (top, bottom, sideFrac) = when (scanZone) {
+            ScanZone.FULL -> Triple(baseTop, baseBottom, 0f)
+            ScanZone.TOP_HALF -> Triple(baseTop, baseTop + (usableH * 0.54f).toInt(), 0f)
+            ScanZone.BOTTOM_HALF -> Triple(baseTop + (usableH * 0.46f).toInt(), baseBottom, 0f)
+            ScanZone.CENTER -> Triple(
+                baseTop + (usableH * 0.14f).toInt(),
+                baseBottom - (usableH * 0.14f).toInt(),
+                0.02f
+            )
+        }
+
+        val left = (safeW * sideFrac).toInt().coerceIn(0, safeW - 16)
+        val right = (safeW * (1f - sideFrac)).toInt().coerceIn(left + 16, safeW)
+        val clampedTop = top.coerceIn(0, safeH - 16)
+        val clampedBottom = bottom.coerceIn(clampedTop + 16, safeH)
+        return intArrayOf(left, clampedTop, right, clampedBottom)
     }
 
     internal fun luminance(color: Int): Int {
