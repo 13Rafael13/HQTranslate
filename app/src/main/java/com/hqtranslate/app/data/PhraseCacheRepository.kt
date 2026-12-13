@@ -8,7 +8,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 /**
- * Ideia 3: Cache persistente em disco (LRU, max 400 frases) para frases repetidas em HQs/mangás.
+ * Ideia 3: Cache persistente em disco (LRU, max 1000 frases) para frases repetidas em HQs/mangás.
  * Garante tradução em 0ms para expressões recorrentes sem consumir RAM extra.
  */
 class PhraseCacheRepository(context: Context) {
@@ -115,7 +115,7 @@ class PhraseCacheRepository(context: Context) {
     companion object {
         private const val PREFS_NAME = "hqtranslate_phrase_cache"
         private const val KEY_CACHE_JSON = "phrase_cache_lru_v1"
-        const val MAX_ENTRIES = 400
+        const val MAX_ENTRIES = 1000
         private val WHITESPACE_REGEX = Regex("\\s+")
 
         internal fun normalizeKey(sourceLangCode: String, originalText: String): String {

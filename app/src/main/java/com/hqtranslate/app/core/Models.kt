@@ -35,6 +35,15 @@ enum class SourceLanguageMode(val labelPt: String, val code: String?) {
     KO("Coreano", "ko")
 }
 
+/**
+ * Modo de cache de frases traduzidas (Desligado / Só repetidas / Salvar todas).
+ */
+enum class PhraseCacheMode(val labelPt: String) {
+    OFF("Não salvar"),
+    SMART_REPEATED("Só repetidas"),
+    SAVE_ALL("Salvar todas")
+}
+
 data class TextBubble(
     val id: Int,
     val bounds: Rect,

@@ -52,6 +52,7 @@ import com.hqtranslate.app.MainActivity
 import com.hqtranslate.app.R
 import com.hqtranslate.app.core.DetectedComicMode
 import com.hqtranslate.app.core.ImageAnalysis
+import com.hqtranslate.app.core.PhraseCacheMode
 import com.hqtranslate.app.core.ScanZone
 import com.hqtranslate.app.core.ScreenTranslationResult
 import com.hqtranslate.app.core.SourceLanguageMode
@@ -469,7 +470,8 @@ class ScreenTranslatorService : Service() {
         val settings = applyAutoReaderProfileIfEnabled()
         val glossary = app.glossaryRepository.getEntriesForComic(settings.activeComicTitle)
         val scanZone = settings.scanZone
-        val activePhraseCache = if (settings.enablePhraseCache) app.phraseCache else null
+        val phraseCacheMode = settings.phraseCacheMode
+        val activePhraseCache = if (phraseCacheMode != PhraseCacheMode.OFF) app.phraseCache else null
 
         sideButton?.isBusy = true
         app.ramManager.beginActiveScan()
@@ -608,8 +610,8 @@ class ScreenTranslatorService : Service() {
                             tileHeight
                         )
                         try {
-                            val tileBubbles = app.ocrEngine.detectBubblesInTile(
-                                tileBitmap = tileBitmap,
+                            val tileBubbles = app.ocrEngine.detectBubblesInStripWithZoomRescue(
+                                stripBitmap = tileBitmap,
                                 offsetX = tileLeft,
                                 offsetY = tileTop,
                                 comicMode = comicMode,
@@ -665,13 +667,19 @@ class ScreenTranslatorService : Service() {
                         mode = comicMode
                     ) { it.bounds }
 
-                    val (stage1Row, failedLangs) = translateBubblesStage1(
+                    val stage1Result = translateBubblesStage1(
                         detectedBubbles = orderedRowBubbles,
                         glossary = glossary,
+                        activeComicTitle = settings.activeComicTitle,
                         sourceLanguageMode = settings.sourceLanguageMode,
                         phraseCache = activePhraseCache,
-                        ensuredModelStatus = ensuredModelStatus
+                        phraseCacheMode = phraseCacheMode,
+                        ensuredModelStatus = ensuredModelStatus,
+                        previousEnContext = recentContext.lastOrNull()?.originalEn
                     )
+                    val stage1Row = stage1Result.bubbles
+                    val failedLangs = stage1Result.failedLangs
+                    val effectiveGlossary = stage1Result.effectiveGlossary
 
                     if (failedLangs.isNotEmpty()) {
                         anyTranslationFailed = true
@@ -690,7 +698,7 @@ class ScreenTranslatorService : Service() {
                         runStage2Revision(
                             stage1Bubbles = stage1Row,
                             comicMode = comicMode,
-                            glossary = glossary,
+                            glossary = effectiveGlossary,
                             recentContext = recentContext
                         )
                     } else {
@@ -743,8 +751,9 @@ class ScreenTranslatorService : Service() {
             if (!activeBitmap.isRecycled) activeBitmap.recycle()
             croppedBitmap = null
 
-            // Flush batched PhraseCache disk writes once per page
+            // Flush batched PhraseCache & FrequencyLearner disk writes once per page
             activePhraseCache?.flush()
+            app.frequencyLearner.flush()
 
             if (activeScanSessionId != sessionId || dismissedScanSessionId == sessionId) return
 
@@ -796,6 +805,7 @@ class ScreenTranslatorService : Service() {
                 if (!bmp.isRecycled) bmp.recycle()
             }
             runCatching { activePhraseCache?.flush() }
+            runCatching { app.frequencyLearner.flush() }
             app.ramManager.endActiveScan(settings.autoUnloadIdleMinutes)
             if (activeScanSessionId == sessionId) {
                 sideButton?.visibility = View.VISIBLE
@@ -849,7 +859,8 @@ class ScreenTranslatorService : Service() {
 
         val settings = applyAutoReaderProfileIfEnabled()
         val glossary = app.glossaryRepository.getEntriesForComic(settings.activeComicTitle)
-        val activePhraseCache = if (settings.enablePhraseCache) app.phraseCache else null
+        val phraseCacheMode = settings.phraseCacheMode
+        val activePhraseCache = if (phraseCacheMode != PhraseCacheMode.OFF) app.phraseCache else null
 
         sideButton?.isBusy = true
         app.ramManager.beginActiveScan()
@@ -933,15 +944,25 @@ class ScreenTranslatorService : Service() {
 
             val targetedBubbles = selectTargetedBubbles(mappedBubbles, rawX, rawY)
             val ensuredModelStatus = HashMap<String, Boolean>()
+            val previousEnContext = app.contextMemory.recentContextForPrompt(limit = 1)
+                .lastOrNull()
+                ?.originalEn
 
-            val (stage1Bubbles, failedLangs) = translateBubblesStage1(
+            val stage1Result = translateBubblesStage1(
                 detectedBubbles = targetedBubbles,
                 glossary = glossary,
+                activeComicTitle = settings.activeComicTitle,
                 sourceLanguageMode = settings.sourceLanguageMode,
                 phraseCache = activePhraseCache,
-                ensuredModelStatus = ensuredModelStatus
+                phraseCacheMode = phraseCacheMode,
+                ensuredModelStatus = ensuredModelStatus,
+                previousEnContext = previousEnContext
             )
+            val stage1Bubbles = stage1Result.bubbles
+            val failedLangs = stage1Result.failedLangs
+            val effectiveGlossary = stage1Result.effectiveGlossary
             activePhraseCache?.flush()
+            app.frequencyLearner.flush()
 
             for (lang in failedLangs) {
                 Toast.makeText(
@@ -968,7 +989,7 @@ class ScreenTranslatorService : Service() {
 
             val finalBubbles = if (stage2Enabled) {
                 val revised = applyManualEdits(
-                    runStage2Revision(stage1Bubbles, comicMode, glossary),
+                    runStage2Revision(stage1Bubbles, comicMode, effectiveGlossary),
                     sessionId
                 )
                 if (activeScanSessionId == sessionId &&
@@ -1006,6 +1027,7 @@ class ScreenTranslatorService : Service() {
                 if (!bmp.isRecycled) bmp.recycle()
             }
             runCatching { activePhraseCache?.flush() }
+            runCatching { app.frequencyLearner.flush() }
             app.ramManager.endActiveScan(settings.autoUnloadIdleMinutes)
             if (activeScanSessionId == sessionId) {
                 sideButton?.visibility = View.VISIBLE
@@ -1039,19 +1061,67 @@ class ScreenTranslatorService : Service() {
         return if (nearest != null) listOf(nearest) else bubbles
     }
 
+    private data class Stage1Result(
+        val bubbles: List<TextBubble>,
+        val failedLangs: Set<String>,
+        val effectiveGlossary: List<GlossaryEntry>
+    )
+
+    private fun mergeGlossaryWithAutoNames(
+        manualGlossary: List<GlossaryEntry>,
+        autoNames: List<GlossaryEntry>
+    ): List<GlossaryEntry> {
+        if (autoNames.isEmpty()) return manualGlossary
+        if (manualGlossary.isEmpty()) return autoNames
+        val existingTerms = HashSet<String>(manualGlossary.size * 2)
+        for (entry in manualGlossary) {
+            existingTerms.add(entry.originalTerm.trim().lowercase())
+        }
+        val merged = ArrayList<GlossaryEntry>(manualGlossary.size + autoNames.size)
+        merged.addAll(manualGlossary)
+        for (auto in autoNames) {
+            val key = auto.originalTerm.trim().lowercase()
+            if (key.isNotEmpty() && existingTerms.add(key)) {
+                merged.add(auto)
+            }
+        }
+        return merged
+    }
+
+    private fun countBubbleWords(text: String): Int {
+        var count = 0
+        var inWord = false
+        for (i in text.indices) {
+            val c = text[i]
+            if (c.isLetterOrDigit()) {
+                if (!inWord) {
+                    count++
+                    inWord = true
+                }
+            } else if (c != '\'' && c != '’' && c != '-') {
+                inWord = false
+            }
+        }
+        return count
+    }
+
     /**
-     * Ideia 3 + Ideia 8 + parallel Stage 1 translation:
-     * Auto-detects language per page/bubble, ensures offline models are downloaded ONCE per scan per
-     * language, translates all bubbles concurrently on Dispatchers.Default, and returns both the
-     * translated bubbles and any languages whose offline model download/translation failed.
+     * Ideia 3 + Ideia 8 + FrequencyLearner + parallel Stage 1 translation:
+     * Auto-detects language per page/bubble, records phrase/n-gram/name frequency observations,
+     * merges auto-detected character names with manual glossary, respects PhraseCacheMode,
+     * triggers multi-pass consensus refinement on repeated or short ambiguous comic phrases,
+     * ensures offline models are downloaded ONCE per scan per language, and translates concurrently.
      */
     private suspend fun translateBubblesStage1(
         detectedBubbles: List<TextBubble>,
         glossary: List<GlossaryEntry>,
+        activeComicTitle: String,
         sourceLanguageMode: SourceLanguageMode,
         phraseCache: PhraseCacheRepository?,
-        ensuredModelStatus: MutableMap<String, Boolean>
-    ): Pair<List<TextBubble>, Set<String>> = withContext(Dispatchers.Default) {
+        phraseCacheMode: PhraseCacheMode,
+        ensuredModelStatus: MutableMap<String, Boolean>,
+        previousEnContext: String? = null
+    ): Stage1Result = withContext(Dispatchers.Default) {
         val pageFallbackLang = if (sourceLanguageMode == SourceLanguageMode.AUTO) {
             val combinedSample = detectedBubbles.joinToString(" ") { it.originalText }.take(400)
             app.fastTranslator.detectLanguageCode(combinedSample, SourceLanguageMode.AUTO)
@@ -1083,14 +1153,47 @@ class ScreenTranslatorService : Service() {
             }
         }
 
+        // Record observations for all bubbles in reading order BEFORE translation so repeated
+        // character names appearing twice on the same page (e.g. "Hiroki") are protected immediately.
+        val observations = withDetectedLang.map { bubble ->
+            app.frequencyLearner.recordObservation(
+                comicTitle = activeComicTitle,
+                sourceLang = bubble.detectedLanguageCode,
+                originalText = bubble.originalText
+            )
+        }
+        val effectiveGlossary = mergeGlossaryWithAutoNames(
+            manualGlossary = glossary,
+            autoNames = app.frequencyLearner.getAutoDetectedNames(activeComicTitle)
+        )
+        val effectivePhraseCache = if (phraseCacheMode == PhraseCacheMode.OFF) null else phraseCache
+
         val translatedPairs = coroutineScope {
-            withDetectedLang.map { bubble ->
+            withDetectedLang.mapIndexed { index, bubble ->
                 async {
+                    val obs = observations[index]
+                    val allowCacheWrite = when (phraseCacheMode) {
+                        PhraseCacheMode.OFF -> false
+                        PhraseCacheMode.SMART_REPEATED ->
+                            app.frequencyLearner.shouldSaveToCache(phraseCacheMode, obs)
+                        PhraseCacheMode.SAVE_ALL -> true
+                    }
+                    val wordCount = countBubbleWords(bubble.originalText)
+                    val useDeepMultiPass =
+                        obs.isRepeatedPhrase || obs.hasRepeatedNgram || wordCount <= 4
+                    val bubblePrevEn = if (index > 0) {
+                        withDetectedLang[index - 1].originalText
+                    } else {
+                        previousEnContext
+                    }
                     val outcome = app.fastTranslator.translateWithStatus(
                         text = bubble.originalText,
-                        glossary = glossary,
+                        glossary = effectiveGlossary,
                         sourceLangCode = bubble.detectedLanguageCode,
-                        phraseCache = phraseCache
+                        phraseCache = effectivePhraseCache,
+                        allowCacheWrite = allowCacheWrite,
+                        useDeepMultiPass = useDeepMultiPass,
+                        previousEnContext = bubblePrevEn
                     )
                     val updated = bubble.copy(
                         draftTranslation = outcome.text,
@@ -1109,7 +1212,11 @@ class ScreenTranslatorService : Service() {
                 failedLangs.add(bubble.detectedLanguageCode)
             }
         }
-        resultBubbles to failedLangs
+        Stage1Result(
+            bubbles = resultBubbles,
+            failedLangs = failedLangs,
+            effectiveGlossary = effectiveGlossary
+        )
     }
 
     private suspend fun runStage2Revision(
@@ -1622,13 +1729,15 @@ class ScreenTranslatorService : Service() {
             )
         }
 
-        // Update persistent phrase cache and flush immediately on Quick-Edit
-        app.phraseCache.put(
-            sourceLangCode = bubble.detectedLanguageCode,
-            originalText = bubble.originalText,
-            translatedText = editedTranslation,
-            flushNow = true
-        )
+        // Update persistent phrase cache and flush immediately on Quick-Edit (unless cache is OFF)
+        if (app.preferences.settings.value.phraseCacheMode != PhraseCacheMode.OFF) {
+            app.phraseCache.put(
+                sourceLangCode = bubble.detectedLanguageCode,
+                originalText = bubble.originalText,
+                translatedText = editedTranslation,
+                flushNow = true
+            )
+        }
 
         if (saveToGlossary) {
             app.glossaryRepository.addOrUpdateEntry(

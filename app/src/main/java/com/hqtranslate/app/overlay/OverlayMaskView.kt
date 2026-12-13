@@ -19,7 +19,9 @@ import com.hqtranslate.app.core.DetectedComicMode
 import com.hqtranslate.app.core.ScanZone
 import com.hqtranslate.app.core.TextBubble
 import kotlin.math.abs
+import kotlin.math.ceil
 import kotlin.math.hypot
+import kotlin.math.sqrt
 
 /**
  * Full-screen transparent overlay that draws translated speech bubbles directly over the original text.
@@ -49,7 +51,21 @@ class OverlayMaskView(
         val right: Int,
         val bottom: Int,
         val textColor: Int,
-        val isNarration: Boolean
+        val isNarration: Boolean,
+        val isFloatingOnArt: Boolean,
+        val minBoundX: Int,
+        val minBoundY: Int,
+        val maxBoundX: Int,
+        val maxBoundY: Int
+    )
+
+    private data class PreparedBubbleLayout(
+        val layout: StaticLayout,
+        val rectLeft: Float,
+        val rectTop: Float,
+        val rectRight: Float,
+        val rectBottom: Float,
+        val availW: Int
     )
 
     private var bubbles: List<TextBubble> = emptyList()
@@ -64,7 +80,7 @@ class OverlayMaskView(
         1f,
         resources.displayMetrics
     )
-    private val minTextSizePx = 10f * scaledDensity
+    private val minTextSizePx = 7.5f * scaledDensity
     private val maxTextSizePx = 22f * scaledDensity
 
     private val touchSlop = ViewConfiguration.get(context).scaledTouchSlop
@@ -173,8 +189,9 @@ class OverlayMaskView(
     private val copyBtnRect = RectF()
     private val closeBtnRect = RectF()
 
-    // Incremental StaticLayout cache keyed by (bubble.id, displayText, bounds, style)
-    private val layoutCache = HashMap<LayoutCacheKey, StaticLayout>()
+    // Incremental StaticLayout + expanded-bounds cache keyed by (bubble.id, displayText, bounds, style)
+    private val layoutCache = HashMap<LayoutCacheKey, PreparedBubbleLayout>()
+    private val expandedBoundsById = HashMap<Int, FloatArray>()
 
     fun updateBubbles(
         newBubbles: List<TextBubble>,
@@ -206,26 +223,37 @@ class OverlayMaskView(
     private fun pruneStaleLayoutCache(newBubbles: List<TextBubble>) {
         if (newBubbles.isEmpty()) {
             layoutCache.clear()
+            expandedBoundsById.clear()
             return
         }
-        if (layoutCache.isEmpty()) return
         val activeById = HashMap<Int, TextBubble>(newBubbles.size * 2)
         for (i in newBubbles.indices) {
             val b = newBubbles[i]
             activeById[b.id] = b
         }
-        val iter = layoutCache.entries.iterator()
-        while (iter.hasNext()) {
-            val key = iter.next().key
-            val b = activeById[key.bubbleId]
-            if (b == null ||
-                b.displayText != key.displayText ||
-                b.bounds.left != key.left ||
-                b.bounds.top != key.top ||
-                b.bounds.right != key.right ||
-                b.bounds.bottom != key.bottom
-            ) {
-                iter.remove()
+        if (layoutCache.isNotEmpty()) {
+            val iter = layoutCache.entries.iterator()
+            while (iter.hasNext()) {
+                val key = iter.next().key
+                val b = activeById[key.bubbleId]
+                if (b == null ||
+                    b.displayText != key.displayText ||
+                    b.bounds.left != key.left ||
+                    b.bounds.top != key.top ||
+                    b.bounds.right != key.right ||
+                    b.bounds.bottom != key.bottom ||
+                    b.isFloatingOnArt != key.isFloatingOnArt
+                ) {
+                    iter.remove()
+                }
+            }
+        }
+        if (expandedBoundsById.isNotEmpty()) {
+            val boundsIter = expandedBoundsById.keys.iterator()
+            while (boundsIter.hasNext()) {
+                if (!activeById.containsKey(boundsIter.next())) {
+                    boundsIter.remove()
+                }
             }
         }
     }
@@ -242,6 +270,7 @@ class OverlayMaskView(
     override fun onDetachedFromWindow() {
         removeCallbacks(longPressRunnable)
         layoutCache.clear()
+        expandedBoundsById.clear()
         super.onDetachedFromWindow()
     }
 
@@ -303,6 +332,44 @@ class OverlayMaskView(
                 )
             }
 
+            // Prepare layout & auto-expand tiny boxes BEFORE drawing the bubble background
+            // so zero translated words are ever clipped or broken mid-word.
+            val resolvedTextColor = if (bubble.isFloatingOnArt) {
+                Color.rgb(248, 248, 252)
+            } else {
+                bubble.textColor
+            }
+            val prepared = prepareBubbleRectAndLayout(
+                bubble = bubble,
+                initialRect = bubbleRect,
+                color = resolvedTextColor,
+                isNarration = bubble.isNarrationBox,
+                minBoundX = minBoundX,
+                minBoundY = minBoundY,
+                maxBoundX = maxBoundX,
+                maxBoundY = maxBoundY
+            )
+            bubbleRect.set(
+                prepared.rectLeft,
+                prepared.rectTop,
+                prepared.rectRight,
+                prepared.rectBottom
+            )
+            val stored = expandedBoundsById[bubble.id]
+            if (stored != null) {
+                stored[0] = prepared.rectLeft
+                stored[1] = prepared.rectTop
+                stored[2] = prepared.rectRight
+                stored[3] = prepared.rectBottom
+            } else {
+                expandedBoundsById[bubble.id] = floatArrayOf(
+                    prepared.rectLeft,
+                    prepared.rectTop,
+                    prepared.rectRight,
+                    prepared.rectBottom
+                )
+            }
+
             if (bubble.isFloatingOnArt) {
                 // Ideia 5: Adaptive contrast translucent dark rounded pill over artwork
                 val pillRadius = 10f * density
@@ -316,10 +383,9 @@ class OverlayMaskView(
 
                 drawFittedText(
                     canvas = canvas,
-                    bubble = bubble,
+                    layout = prepared.layout,
                     rect = bubbleRect,
-                    color = Color.rgb(248, 248, 252),
-                    isNarration = bubble.isNarrationBox
+                    availW = prepared.availW
                 )
             } else {
                 // Standard solid speech bubble or narration box
@@ -338,10 +404,9 @@ class OverlayMaskView(
 
                 drawFittedText(
                     canvas = canvas,
-                    bubble = bubble,
+                    layout = prepared.layout,
                     rect = bubbleRect,
-                    color = bubble.textColor,
-                    isNarration = bubble.isNarrationBox
+                    availW = prepared.availW
                 )
             }
 
@@ -465,16 +530,21 @@ class OverlayMaskView(
         )
     }
 
-    private fun drawFittedText(
-        canvas: Canvas,
+    /**
+     * Measures & caches the best-fit StaticLayout for a bubble and symmetrically auto-expands
+     * tiny boxes (clamped cleanly inside screen bounds) BEFORE drawing the background mask,
+     * so long Portuguese words or phrases are never clipped or broken mid-word.
+     */
+    private fun prepareBubbleRectAndLayout(
         bubble: TextBubble,
-        rect: RectF,
+        initialRect: RectF,
         color: Int,
-        isNarration: Boolean
-    ) {
-        val availW = (rect.width() - 6f * density).toInt().coerceAtLeast((16f * density).toInt())
-        val availH = (rect.height() - 4f * density).toInt().coerceAtLeast((12f * density).toInt())
-
+        isNarration: Boolean,
+        minBoundX: Float,
+        minBoundY: Float,
+        maxBoundX: Float,
+        maxBoundY: Float
+    ): PreparedBubbleLayout {
         val cacheKey = LayoutCacheKey(
             bubbleId = bubble.id,
             displayText = bubble.displayText,
@@ -483,24 +553,148 @@ class OverlayMaskView(
             right = bubble.bounds.right,
             bottom = bubble.bounds.bottom,
             textColor = color,
+            isNarration = isNarration,
+            isFloatingOnArt = bubble.isFloatingOnArt,
+            minBoundX = minBoundX.toInt(),
+            minBoundY = minBoundY.toInt(),
+            maxBoundX = maxBoundX.toInt(),
+            maxBoundY = maxBoundY.toInt()
+        )
+        layoutCache[cacheKey]?.let { return it }
+
+        val text = bubble.displayText
+        val innerPadH = 6f * density
+        val innerPadV = 4f * density
+        val minAvailW = (16f * density).toInt()
+        val minAvailH = (12f * density).toInt()
+
+        val availW = (initialRect.width() - innerPadH).toInt().coerceAtLeast(minAvailW)
+        val availH = (initialRect.height() - innerPadV).toInt().coerceAtLeast(minAvailH)
+
+        val initialLayout = buildBestFitLayout(
+            text = text,
+            availW = availW,
+            availH = availH,
+            color = color,
             isNarration = isNarration
         )
 
-        val cached = layoutCache[cacheKey]
-        val layout = if (cached != null) {
-            cached
+        val words = text.split(' ', '\n', '\r', '\t').filter { it.isNotEmpty() }
+        val longestWordAtLayoutSize = maxWordWidth(words, initialLayout.paint)
+        val needsExpansion = text.isNotBlank() &&
+            (initialLayout.height > availH || longestWordAtLayoutSize > availW.toFloat())
+
+        val prepared = if (!needsExpansion) {
+            PreparedBubbleLayout(
+                layout = initialLayout,
+                rectLeft = initialRect.left,
+                rectTop = initialRect.top,
+                rectRight = initialRect.right,
+                rectBottom = initialRect.bottom,
+                availW = availW
+            )
         } else {
-            val built = buildBestFitLayout(
-                text = bubble.displayText,
-                availW = availW,
-                availH = availH,
+            val minTp = TextPaint(textPaint).apply {
+                this.color = color
+                typeface = if (isNarration) italicTypeface else boldTypeface
+                textSize = minTextSizePx
+            }
+            val longestWordMinW = maxWordWidth(words, minTp)
+            val singleLineMinW = minTp.measureText(text.replace('\n', ' '))
+            val minWordAvailW = ceil(longestWordMinW + 2f * density)
+
+            val targetAvailW = if (initialLayout.height > availH) {
+                val ratio = (initialLayout.height.toFloat() / availH.coerceAtLeast(1)).coerceAtLeast(1f)
+                val balancedW = availW.toFloat() * sqrt(ratio)
+                maxOf(availW.toFloat(), minWordAvailW, balancedW)
+                    .coerceAtMost(maxOf(minWordAvailW, singleLineMinW + 4f * density))
+            } else {
+                maxOf(availW.toFloat(), minWordAvailW)
+            }
+            val requiredBoxW = maxOf(initialRect.width(), targetAvailW + innerPadH)
+
+            // First expand horizontally within screen bounds so vertical height measurement uses real width
+            val horizExpanded = computeExpandedBoxBounds(
+                left = initialRect.left,
+                top = initialRect.top,
+                right = initialRect.right,
+                bottom = initialRect.bottom,
+                requiredW = requiredBoxW,
+                requiredH = initialRect.height(),
+                minX = minBoundX,
+                minY = minBoundY,
+                maxX = maxBoundX,
+                maxY = maxBoundY
+            )
+            val widenedAvailW = ((horizExpanded[2] - horizExpanded[0]) - innerPadH)
+                .toInt()
+                .coerceAtLeast(minAvailW)
+            val minMeasureLayout = buildStaticLayout(text, minTp, widenedAvailW)
+            val requiredBoxH = maxOf(
+                initialRect.height(),
+                minMeasureLayout.height + innerPadV + 2f * density
+            )
+
+            var expanded = computeExpandedBoxBounds(
+                left = initialRect.left,
+                top = initialRect.top,
+                right = initialRect.right,
+                bottom = initialRect.bottom,
+                requiredW = requiredBoxW,
+                requiredH = requiredBoxH,
+                minX = minBoundX,
+                minY = minBoundY,
+                maxX = maxBoundX,
+                maxY = maxBoundY
+            )
+            val finalAvailW = ((expanded[2] - expanded[0]) - innerPadH)
+                .toInt()
+                .coerceAtLeast(minAvailW)
+            val finalAvailH = ((expanded[3] - expanded[1]) - innerPadV)
+                .toInt()
+                .coerceAtLeast(minAvailH)
+            val finalLayout = buildBestFitLayout(
+                text = text,
+                availW = finalAvailW,
+                availH = finalAvailH,
                 color = color,
                 isNarration = isNarration
             )
-            layoutCache[cacheKey] = built
-            built
+            if (finalLayout.height > finalAvailH) {
+                expanded = computeExpandedBoxBounds(
+                    left = expanded[0],
+                    top = expanded[1],
+                    right = expanded[2],
+                    bottom = expanded[3],
+                    requiredW = expanded[2] - expanded[0],
+                    requiredH = finalLayout.height + innerPadV + 2f * density,
+                    minX = minBoundX,
+                    minY = minBoundY,
+                    maxX = maxBoundX,
+                    maxY = maxBoundY
+                )
+            }
+
+            PreparedBubbleLayout(
+                layout = finalLayout,
+                rectLeft = expanded[0],
+                rectTop = expanded[1],
+                rectRight = expanded[2],
+                rectBottom = expanded[3],
+                availW = finalAvailW
+            )
         }
 
+        layoutCache[cacheKey] = prepared
+        return prepared
+    }
+
+    private fun drawFittedText(
+        canvas: Canvas,
+        layout: StaticLayout,
+        rect: RectF,
+        availW: Int
+    ) {
         canvas.save()
         val dx = rect.left + (rect.width() - availW) / 2f
         val dy = rect.top + ((rect.height() - layout.height) / 2f).coerceAtLeast(1.5f * density)
@@ -526,7 +720,7 @@ class OverlayMaskView(
         }
 
         var lo = minTextSizePx
-        var hi = (availH * 0.44f).coerceIn(minTextSizePx, maxTextSizePx)
+        var hi = (availH * 0.72f).coerceIn(minTextSizePx, maxTextSizePx)
 
         // Fast path: check upper bound first (many short/medium bubbles finish in 1 build)
         tp.textSize = hi
@@ -577,6 +771,15 @@ class OverlayMaskView(
         return true
     }
 
+    private fun maxWordWidth(words: List<String>, tp: TextPaint): Float {
+        var maxW = 0f
+        for (i in words.indices) {
+            val w = tp.measureText(words[i])
+            if (w > maxW) maxW = w
+        }
+        return maxW
+    }
+
     private fun buildStaticLayout(text: String, tp: TextPaint, availW: Int): StaticLayout {
         return StaticLayout.Builder
             .obtain(text, 0, text.length, tp, availW)
@@ -591,8 +794,13 @@ class OverlayMaskView(
     private fun findBubbleAt(screenX: Float, screenY: Float): TextBubble? {
         val hitPad = 6f * density
         return bubbles.firstOrNull { b ->
-            screenX >= b.bounds.left - hitPad && screenX <= b.bounds.right + hitPad &&
-                screenY >= b.bounds.top - hitPad && screenY <= b.bounds.bottom + hitPad
+            val expanded = expandedBoundsById[b.id]
+            val l = expanded?.get(0) ?: b.bounds.left.toFloat()
+            val t = expanded?.get(1) ?: b.bounds.top.toFloat()
+            val r = expanded?.get(2) ?: b.bounds.right.toFloat()
+            val bt = expanded?.get(3) ?: b.bounds.bottom.toFloat()
+            screenX >= l - hitPad && screenX <= r + hitPad &&
+                screenY >= t - hitPad && screenY <= bt + hitPad
         }
     }
 
@@ -724,5 +932,61 @@ class OverlayMaskView(
         private const val LABEL_SPEAK = "🔊 Ouvir"
         private const val LABEL_COPY = "📋 Copiar"
         private const val LABEL_CLOSE = "✕"
+
+        /**
+         * Pure JVM-testable helper that symmetrically expands a bubble box outward so its
+         * width and height fit requiredW and requiredH without clipping text, while shifting
+         * and clamping cleanly inside the visible screen area (minX..maxX, minY..maxY).
+         * Returns a 4-element FloatArray of (newLeft, newTop, newRight, newBottom).
+         */
+        internal fun computeExpandedBoxBounds(
+            left: Float,
+            top: Float,
+            right: Float,
+            bottom: Float,
+            requiredW: Float,
+            requiredH: Float,
+            minX: Float,
+            minY: Float,
+            maxX: Float,
+            maxY: Float
+        ): FloatArray {
+            val safeMinX = minOf(minX, maxX)
+            val safeMaxX = maxOf(minX, maxX)
+            val safeMinY = minOf(minY, maxY)
+            val safeMaxY = maxOf(minY, maxY)
+            val maxSpanW = (safeMaxX - safeMinX).coerceAtLeast(0f)
+            val maxSpanH = (safeMaxY - safeMinY).coerceAtLeast(0f)
+
+            val curW = (right - left).coerceAtLeast(0f)
+            val curH = (bottom - top).coerceAtLeast(0f)
+            val targetW = maxOf(curW, requiredW).coerceAtMost(maxSpanW)
+            val targetH = maxOf(curH, requiredH).coerceAtMost(maxSpanH)
+
+            val cx = (left + right) * 0.5f
+            val cy = (top + bottom) * 0.5f
+
+            var newLeft = cx - targetW * 0.5f
+            var newRight = newLeft + targetW
+            if (newLeft < safeMinX) {
+                newLeft = safeMinX
+                newRight = (safeMinX + targetW).coerceAtMost(safeMaxX)
+            } else if (newRight > safeMaxX) {
+                newRight = safeMaxX
+                newLeft = (safeMaxX - targetW).coerceAtLeast(safeMinX)
+            }
+
+            var newTop = cy - targetH * 0.5f
+            var newBottom = newTop + targetH
+            if (newTop < safeMinY) {
+                newTop = safeMinY
+                newBottom = (safeMinY + targetH).coerceAtMost(safeMaxY)
+            } else if (newBottom > safeMaxY) {
+                newBottom = safeMaxY
+                newTop = (safeMaxY - targetH).coerceAtLeast(safeMinY)
+            }
+
+            return floatArrayOf(newLeft, newTop, newRight, newBottom)
+        }
     }
 }

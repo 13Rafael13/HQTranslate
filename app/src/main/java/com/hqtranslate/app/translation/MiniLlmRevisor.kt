@@ -81,6 +81,9 @@ class MiniLlmRevisor {
         // 2) Always enforce gender consistency based on glossary hints + recent context
         text = applyGenderConsistency(text, glossary, recentContext)
 
+        // 2.5) Always fix literal Portuguese mistranslations & stray leading dots via ComicIdiomsDictionary
+        text = ComicIdiomsDictionary.fixLiteralPortugueseMistakes(originalEn, text)
+
         // 3) Natural Brazilian Portuguese comic-book phrasing (skip idiom list on trivial 1-2 word bubbles)
         if (shouldRevise(originalEn, draftPt)) {
             for ((pattern, replacement) in COMIC_REPLACEMENTS) {
@@ -104,9 +107,17 @@ class MiniLlmRevisor {
             text = text.trimEnd('.') + "..."
         }
 
-        // 5) Keep consistent capitalization if original started uppercase
-        if (text.isNotEmpty() && origTrim.firstOrNull()?.isUpperCase() == true) {
-            text = text.replaceFirstChar { it.uppercaseChar() }
+        // 5) Keep consistent capitalization if original started uppercase (including after leading "...")
+        val firstOrigLetter = origTrim.firstOrNull { it.isLetter() }
+        if (text.isNotEmpty() && firstOrigLetter?.isUpperCase() == true) {
+            val firstTextLetterIdx = text.indexOfFirst { it.isLetter() }
+            if (firstTextLetterIdx == 0) {
+                text = text.replaceFirstChar { it.uppercaseChar() }
+            } else if (firstTextLetterIdx > 0 && text.startsWith("...")) {
+                val chars = text.toCharArray()
+                chars[firstTextLetterIdx] = chars[firstTextLetterIdx].uppercaseChar()
+                text = String(chars)
+            }
         }
 
         return text

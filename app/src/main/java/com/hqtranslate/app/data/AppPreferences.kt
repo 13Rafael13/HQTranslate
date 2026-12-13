@@ -1,6 +1,7 @@
 package com.hqtranslate.app.data
 
 import android.content.Context
+import com.hqtranslate.app.core.PhraseCacheMode
 import com.hqtranslate.app.core.ReadingModePreference
 import com.hqtranslate.app.core.ScanZone
 import com.hqtranslate.app.core.SourceLanguageMode
@@ -11,13 +12,14 @@ import kotlinx.coroutines.flow.asStateFlow
 data class UserSettings(
     val readingMode: ReadingModePreference = ReadingModePreference.AUTO,
     val scanZone: ScanZone = ScanZone.FULL,
-    val trimMarginPercent: Int = 6,
+    val trimMarginPercent: Int = 3,
     val filterSfx: Boolean = true,
     val enableStage2Revisor: Boolean = true,
     val autoUnloadIdleMinutes: Int = 2,
     val activeComicTitle: String = "Geral",
     val idleFadeSideButton: Boolean = true,
     val enableTargetLupa: Boolean = true,
+    val phraseCacheMode: PhraseCacheMode = PhraseCacheMode.SMART_REPEATED,
     val enablePhraseCache: Boolean = true,
     val grayscaleOcr: Boolean = true,
     val sourceLanguageMode: SourceLanguageMode = SourceLanguageMode.AUTO,
@@ -42,17 +44,26 @@ class AppPreferences(context: Context) {
         val langName = prefs.getString(KEY_SOURCE_LANG_MODE, SourceLanguageMode.AUTO.name)
         val langMode = runCatching { SourceLanguageMode.valueOf(langName ?: "") }
             .getOrDefault(SourceLanguageMode.AUTO)
+        val cacheMode = if (prefs.contains(KEY_PHRASE_CACHE_MODE)) {
+            val savedMode = prefs.getString(KEY_PHRASE_CACHE_MODE, PhraseCacheMode.SMART_REPEATED.name)
+            runCatching { PhraseCacheMode.valueOf(savedMode ?: "") }
+                .getOrDefault(PhraseCacheMode.SMART_REPEATED)
+        } else {
+            val legacyEnabled = prefs.getBoolean(KEY_ENABLE_PHRASE_CACHE, true)
+            if (legacyEnabled) PhraseCacheMode.SMART_REPEATED else PhraseCacheMode.OFF
+        }
         return UserSettings(
             readingMode = mode,
             scanZone = zone,
-            trimMarginPercent = prefs.getInt(KEY_TRIM_MARGIN, 6).coerceIn(0, 20),
+            trimMarginPercent = prefs.getInt(KEY_TRIM_MARGIN, 3).coerceIn(0, 20),
             filterSfx = prefs.getBoolean(KEY_FILTER_SFX, true),
             enableStage2Revisor = prefs.getBoolean(KEY_STAGE2_ENABLED, true),
             autoUnloadIdleMinutes = prefs.getInt(KEY_IDLE_MINUTES, 2).coerceIn(1, 15),
             activeComicTitle = prefs.getString(KEY_ACTIVE_COMIC, "Geral") ?: "Geral",
             idleFadeSideButton = prefs.getBoolean(KEY_IDLE_FADE_SIDE_BUTTON, true),
             enableTargetLupa = prefs.getBoolean(KEY_ENABLE_TARGET_LUPA, true),
-            enablePhraseCache = prefs.getBoolean(KEY_ENABLE_PHRASE_CACHE, true),
+            phraseCacheMode = cacheMode,
+            enablePhraseCache = cacheMode != PhraseCacheMode.OFF,
             grayscaleOcr = prefs.getBoolean(KEY_GRAYSCALE_OCR, true),
             sourceLanguageMode = langMode,
             enableAutoReaderProfile = prefs.getBoolean(KEY_ENABLE_AUTO_READER_PROFILE, true),
@@ -61,7 +72,19 @@ class AppPreferences(context: Context) {
     }
 
     fun update(transform: (UserSettings) -> UserSettings) {
-        val next = transform(_settings.value)
+        val prev = _settings.value
+        val rawNext = transform(prev)
+        val syncedMode = when {
+            rawNext.phraseCacheMode != prev.phraseCacheMode -> rawNext.phraseCacheMode
+            rawNext.enablePhraseCache != prev.enablePhraseCache -> {
+                if (rawNext.enablePhraseCache) PhraseCacheMode.SMART_REPEATED else PhraseCacheMode.OFF
+            }
+            else -> rawNext.phraseCacheMode
+        }
+        val next = rawNext.copy(
+            phraseCacheMode = syncedMode,
+            enablePhraseCache = syncedMode != PhraseCacheMode.OFF
+        )
         _settings.value = next
         prefs.edit()
             .putString(KEY_READING_MODE, next.readingMode.name)
@@ -73,6 +96,7 @@ class AppPreferences(context: Context) {
             .putString(KEY_ACTIVE_COMIC, next.activeComicTitle)
             .putBoolean(KEY_IDLE_FADE_SIDE_BUTTON, next.idleFadeSideButton)
             .putBoolean(KEY_ENABLE_TARGET_LUPA, next.enableTargetLupa)
+            .putString(KEY_PHRASE_CACHE_MODE, next.phraseCacheMode.name)
             .putBoolean(KEY_ENABLE_PHRASE_CACHE, next.enablePhraseCache)
             .putBoolean(KEY_GRAYSCALE_OCR, next.grayscaleOcr)
             .putString(KEY_SOURCE_LANG_MODE, next.sourceLanguageMode.name)
@@ -91,6 +115,7 @@ class AppPreferences(context: Context) {
         private const val KEY_ACTIVE_COMIC = "active_comic_title"
         private const val KEY_IDLE_FADE_SIDE_BUTTON = "idle_fade_side_button"
         private const val KEY_ENABLE_TARGET_LUPA = "enable_target_lupa"
+        private const val KEY_PHRASE_CACHE_MODE = "phrase_cache_mode"
         private const val KEY_ENABLE_PHRASE_CACHE = "enable_phrase_cache"
         private const val KEY_GRAYSCALE_OCR = "grayscale_ocr"
         private const val KEY_SOURCE_LANG_MODE = "source_language_mode"

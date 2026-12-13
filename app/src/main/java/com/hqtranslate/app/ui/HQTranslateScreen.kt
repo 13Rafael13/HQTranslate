@@ -62,6 +62,7 @@ import androidx.compose.ui.unit.dp
 import com.hqtranslate.app.HQTranslateApp
 import com.hqtranslate.app.R
 import com.hqtranslate.app.core.DetectedComicMode
+import com.hqtranslate.app.core.PhraseCacheMode
 import com.hqtranslate.app.core.ReadingModePreference
 import com.hqtranslate.app.core.ScanZone
 import com.hqtranslate.app.core.SourceLanguageMode
@@ -183,6 +184,8 @@ private fun DashboardTab(
     val ram by app.ramManager.telemetry.collectAsState()
     val isRunning by ScreenTranslatorService.isRunning.collectAsState()
     val phraseCacheCount by app.phraseCache.entryCount.collectAsState()
+    val trackedCount by app.frequencyLearner.trackedPhrasesCount.collectAsState()
+    val autoNamesCount by app.frequencyLearner.autoDetectedNamesCount.collectAsState()
     val readerProfiles by app.readerProfiles.profiles.collectAsState()
     val scope = rememberCoroutineScope()
 
@@ -524,7 +527,7 @@ private fun DashboardTab(
             }
         }
 
-        // 5) Tradução & Otimizações (Ideia 3 Cache, Ideia 4 Grayscale OCR, Stage 2, SFX)
+        // 5) Tradução & Otimizações (Ideia 3 Cache, FrequencyLearner, Ideia 4 Grayscale OCR, Stage 2, SFX)
         item {
             Card(
                 colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
@@ -549,38 +552,61 @@ private fun DashboardTab(
                     )
 
                     Spacer(Modifier.height(12.dp))
+                    HorizontalDivider(color = Color(0xFF283049))
+                    Spacer(Modifier.height(12.dp))
 
-                    // Ideia 3: Persistent Phrase Cache
+                    // Ideia 3 + FrequencyLearner: 3-way Phrase Cache mode + live stats
+                    Text("Cache Inteligente de Frases", fontWeight = FontWeight.Medium)
+                    Text(
+                        "Controla o salvamento em disco e detecta nomes e falas repetidas automaticamente.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = Color(0xFFA0A7C0)
+                    )
+                    Spacer(Modifier.height(8.dp))
+
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        PhraseCacheMode.entries.forEach { mode ->
+                            FilterChip(
+                                selected = settings.phraseCacheMode == mode,
+                                onClick = {
+                                    app.preferences.update { it.copy(phraseCacheMode = mode) }
+                                },
+                                label = { Text(mode.labelPt) }
+                            )
+                        }
+                    }
+
+                    Spacer(Modifier.height(8.dp))
+
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text("Cache de Frases em Disco", fontWeight = FontWeight.Medium)
-                            Text(
-                                "Reaproveita falas repetidas em 0 ms ($phraseCacheCount salvas).",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = Color(0xFFA0A7C0)
-                            )
-                        }
+                        Text(
+                            "Cache: $phraseCacheCount frases • Rastreadas: $trackedCount/1000 • Nomes auto: $autoNamesCount",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = Color(0xFFB4BBD2),
+                            modifier = Modifier.weight(1f)
+                        )
                         Spacer(Modifier.width(8.dp))
                         OutlinedButton(
-                            onClick = { app.phraseCache.clear() },
-                            enabled = phraseCacheCount > 0,
+                            onClick = {
+                                app.phraseCache.clear()
+                                app.frequencyLearner.clear()
+                            },
+                            enabled = phraseCacheCount > 0 || trackedCount > 0 || autoNamesCount > 0,
                             contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
                         ) {
                             Text("Limpar", style = MaterialTheme.typography.labelMedium)
                         }
-                        Spacer(Modifier.width(8.dp))
-                        Switch(
-                            checked = settings.enablePhraseCache,
-                            onCheckedChange = { enabled ->
-                                app.preferences.update { it.copy(enablePhraseCache = enabled) }
-                            }
-                        )
                     }
 
+                    Spacer(Modifier.height(12.dp))
+                    HorizontalDivider(color = Color(0xFF283049))
                     Spacer(Modifier.height(12.dp))
 
                     // Stage 2 toggle
@@ -604,6 +630,22 @@ private fun DashboardTab(
                             app.preferences.update { it.copy(filterSfx = enabled) }
                         }
                     )
+
+                    Spacer(Modifier.height(12.dp))
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(MaterialTheme.colorScheme.surfaceVariant)
+                            .padding(10.dp)
+                    ) {
+                        Text(
+                            "Dicionário de 250+ gírias & expressões difíceis ativo + Zoom Virtual para texto pequeno",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.Medium,
+                            color = MaterialTheme.colorScheme.secondary
+                        )
+                    }
                 }
             }
         }

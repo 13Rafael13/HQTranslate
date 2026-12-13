@@ -3,10 +3,14 @@ package com.hqtranslate.app.core
 import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.Rect
+import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.ceil
+import kotlin.math.floor
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.roundToInt
+import kotlin.math.sin
 import kotlin.math.sqrt
 
 /**
@@ -290,8 +294,8 @@ object ImageAnalysis {
 
     /**
      * Ideia 5: Pure JVM-testable luminance standard deviation of border samples.
-     * High spread (> 34f) means detailed comic artwork/lines sit directly behind the text
-     * rather than a uniform speech bubble interior.
+     * High spread (> 42f) combined with the absence of a dominant uniform bubble plateau means
+     * detailed comic artwork/lines sit directly behind the text rather than a solid speech bubble.
      */
     internal fun computeLumaSpread(lumas: IntArray): Float {
         if (lumas.size <= 1) return 0f
@@ -309,6 +313,56 @@ object ImageAnalysis {
     }
 
     /**
+     * Pure JVM-testable solid speech-bubble detector over sorted border luminance samples.
+     * Inspects the brighter 60% plateau and 75th-percentile cluster: if at least 45% of samples
+     * cluster within +/-24 luma of the 75th-percentile background (or the brighter-60% span is
+     * tight, or a dominant dark bubble interior covers at least 55% of samples), returns true so
+     * black bubble borders or ink strokes along up to ~40% of the sample ring never falsely flag a
+     * solid speech bubble as floating text on textured artwork.
+     */
+    internal fun isUniformBubbleBackground(sortedLumas: IntArray): Boolean {
+        val n = sortedLumas.size
+        if (n <= 3) return true
+
+        var alreadySorted = true
+        for (i in 1 until n) {
+            if (sortedLumas[i] < sortedLumas[i - 1]) {
+                alreadySorted = false
+                break
+            }
+        }
+        val arr = if (alreadySorted) sortedLumas else sortedLumas.copyOf().also { it.sort() }
+
+        val p25Idx = ((n - 1) * 0.25f).toInt().coerceIn(0, n - 1)
+        val p40Idx = ((n - 1) * 0.40f).toInt().coerceIn(0, n - 1)
+        val p75Idx = ((n - 1) * 0.75f).toInt().coerceIn(0, n - 1)
+        val p80Idx = ((n - 1) * 0.80f).toInt().coerceIn(0, n - 1)
+
+        val p25 = arr[p25Idx]
+        val p75 = arr[p75Idx]
+        val brightIqr = arr[p80Idx] - arr[p40Idx]
+
+        // Tight upper-60% plateau (e.g. solid white bubble with dark outline on <= 40% of border)
+        if (brightIqr <= 28) return true
+
+        var nearP75 = 0
+        var nearP25 = 0
+        for (v in arr) {
+            if (abs(v - p75) <= 24) nearP75++
+            if (abs(v - p25) <= 24) nearP25++
+        }
+
+        val brightFrac = nearP75.toFloat() / n.toFloat()
+        val darkFrac = nearP25.toFloat() / n.toFloat()
+
+        // Equal 50/50 high-contrast screentone or hatching has no single dominant solid bubble
+        val isBimodalSplit = (p75 - p25) > 48 && brightFrac >= 0.45f && darkFrac >= 0.45f
+        if (isBimodalSplit) return false
+
+        return brightFrac >= 0.45f || (darkFrac >= 0.55f && p25 <= 75)
+    }
+
+    /**
      * Samples pixels along the border of the text bounding box using bulk row/column reads and
      * primitive arrays (zero boxing) to match the bubble's true background
      * (white speech bubble, dark dramatic bubble, tinted narration box, or floating text over art).
@@ -318,17 +372,19 @@ object ImageAnalysis {
         val bmpH = bitmap.height
         if (bmpW <= 0 || bmpH <= 0) {
             return BubbleColors(
-                backgroundColor = Color.argb(242, 255, 255, 255),
-                textColor = Color.rgb(20, 20, 24),
+                backgroundColor = Color.argb(248, 252, 252, 254),
+                textColor = Color.rgb(18, 18, 22),
                 isNarrationBox = false,
                 isFloatingOnArt = false
             )
         }
 
-        val left = (bounds.left - 4).coerceIn(0, bmpW - 1)
-        val right = (bounds.right + 4).coerceIn(left, bmpW - 1)
-        val top = (bounds.top - 4).coerceIn(0, bmpH - 1)
-        val bottom = (bounds.bottom + 4).coerceIn(top, bmpH - 1)
+        // Sample 2px outside the tight text box along the middle 20%..80% of each edge
+        // (excluding the 4 corners, which often poke outside oval speech bubbles into dark art)
+        val left = (bounds.left - 2).coerceIn(0, bmpW - 1)
+        val right = (bounds.right + 2).coerceIn(left, bmpW - 1)
+        val top = (bounds.top - 2).coerceIn(0, bmpH - 1)
+        val bottom = (bounds.bottom + 2).coerceIn(top, bmpH - 1)
 
         val spanW = (right - left + 1).coerceAtLeast(1)
         val spanH = (bottom - top + 1).coerceAtLeast(1)
@@ -349,8 +405,10 @@ object ImageAnalysis {
         val maxRelY = spanH - 1
         var outIdx = 0
         for (i in 0..steps) {
-            val relX = (maxRelX * i) / steps
-            val relY = (maxRelY * i) / steps
+            // 20%..80% mid-edge positions: (40 + 15 * i) / 200
+            val edgeWeight = 40 + 15 * i
+            val relX = ((maxRelX * edgeWeight) / 200).coerceIn(0, maxRelX)
+            val relY = ((maxRelY * edgeWeight) / 200).coerceIn(0, maxRelY)
 
             val pTop = topRow[relX]
             samples[outIdx] = pTop
@@ -373,18 +431,9 @@ object ImageAnalysis {
             outIdx++
         }
 
-        // Ideia 5: Detect floating text over textured artwork via border luminance spread
         val spread = computeLumaSpread(lumas)
-        if (spread > 34f) {
-            return BubbleColors(
-                backgroundColor = Color.argb(228, 18, 20, 28),
-                textColor = Color.rgb(248, 248, 252),
-                isNarrationBox = false,
-                isFloatingOnArt = true
-            )
-        }
 
-        // In-place insertion sort on 36 primitives (zero heap allocations) to pick 70th-percentile background
+        // In-place insertion sort on 36 primitives (zero heap allocations)
         for (i in 1 until 36) {
             val keyLuma = lumas[i]
             val keySample = samples[i]
@@ -398,7 +447,26 @@ object ImageAnalysis {
             samples[j + 1] = keySample
         }
 
-        val bgIdx = (36 * 0.7f).toInt().coerceIn(0, 35)
+        // Ideia 5: Only treat as floating text over artwork when there is NO dominant uniform
+        // bubble plateau AND luminance spread exceeds 42f.
+        if (!isUniformBubbleBackground(lumas) && spread > 42f) {
+            return BubbleColors(
+                backgroundColor = Color.argb(228, 18, 20, 28),
+                textColor = Color.rgb(248, 248, 252),
+                isNarrationBox = false,
+                isFloatingOnArt = true
+            )
+        }
+
+        val p25Luma = lumas[9]
+        val p75Luma = lumas[26]
+        var nearDark = 0
+        var nearBright = 0
+        for (v in lumas) {
+            if (abs(v - p25Luma) <= 24) nearDark++
+            if (abs(v - p75Luma) <= 24) nearBright++
+        }
+        val bgIdx = if (p25Luma <= 75 && nearDark >= 20 && nearDark > nearBright) 9 else 26
         val bg = samples[bgIdx]
         val bgLuma = lumas[bgIdx]
 
@@ -409,7 +477,16 @@ object ImageAnalysis {
         val minC = min(r, min(g, b))
         val isTinted = (maxC - minC) > 32 && maxC > 40 && bgLuma > 70
 
-        val textColor = if (bgLuma > 135) Color.rgb(20, 20, 24) else Color.rgb(245, 245, 248)
+        if (bgLuma >= 200 && !isTinted) {
+            return BubbleColors(
+                backgroundColor = Color.argb(248, 252, 252, 254),
+                textColor = Color.rgb(18, 18, 22),
+                isNarrationBox = false,
+                isFloatingOnArt = false
+            )
+        }
+
+        val textColor = if (bgLuma > 135) Color.rgb(18, 18, 22) else Color.rgb(245, 245, 248)
         return BubbleColors(
             backgroundColor = Color.argb(242, r, g, b),
             textColor = textColor,
@@ -507,6 +584,61 @@ object ImageAnalysis {
     }
 
     /**
+     * Pure JVM-testable unsharp-mask pixel calculation: sharpens center against its local 3x3
+     * average by amountPercent and clamps cleanly to 0..255.
+     */
+    internal fun applyUnsharpPixel(center: Int, avgNeighbor: Int, amountPercent: Int = 65): Int {
+        val c = center.coerceIn(0, 255)
+        val avg = avgNeighbor.coerceIn(0, 255)
+        val amount = amountPercent.coerceAtLeast(0)
+        return (c + ((c - avg) * amount) / 100).coerceIn(0, 255)
+    }
+
+    /**
+     * Fast in-place 3x3 box-blur unsharp mask directly on the Y luma plane of an NV21 buffer.
+     * Uses only three rolling width-sized IntArrays (zero extra Bitmap allocations, ~20 KB peak)
+     * so tiny or blurry manga/book lettering becomes razor-sharp for ML Kit OCR on 4 GB RAM devices.
+     */
+    fun sharpenNv21YPlane(nv21: ByteArray, width: Int, height: Int, amountPercent: Int = 65) {
+        if (width < 3 || height < 3 || amountPercent <= 0) return
+        val ySize = width * height
+        if (nv21.size < ySize) return
+
+        var prevRow = IntArray(width)
+        var currRow = IntArray(width)
+        var nextRow = IntArray(width)
+
+        for (x in 0 until width) {
+            prevRow[x] = nv21[x].toInt() and 0xFF
+            currRow[x] = nv21[width + x].toInt() and 0xFF
+        }
+
+        for (y in 1 until height - 1) {
+            val nextOffset = (y + 1) * width
+            for (x in 0 until width) {
+                nextRow[x] = nv21[nextOffset + x].toInt() and 0xFF
+            }
+
+            val rowOffset = y * width
+            var col0 = prevRow[0] + currRow[0] + nextRow[0]
+            var col1 = prevRow[1] + currRow[1] + nextRow[1]
+
+            for (x in 1 until width - 1) {
+                val col2 = prevRow[x + 1] + currRow[x + 1] + nextRow[x + 1]
+                val avg = (col0 + col1 + col2) / 9
+                nv21[rowOffset + x] = applyUnsharpPixel(currRow[x], avg, amountPercent).toByte()
+                col0 = col1
+                col1 = col2
+            }
+
+            val recycled = prevRow
+            prevRow = currRow
+            currRow = nextRow
+            nextRow = recycled
+        }
+    }
+
+    /**
      * Ideia 2 (Lupa / Alvo de 1 balão):
      * Computes (left, top, right, bottom) centered on (centerX, centerY), covering ~55% of width
      * and ~26% of height, clamped inside (0..width, 0..height).
@@ -572,12 +704,15 @@ object ImageAnalysis {
         Regex("([\\p{Lu}]{2,})[\\-\u2010\u2011][ \\t]+([\\p{Lu}]{2,})")
     private val LINEBREAK_REGEX = Regex("\\r?\\n")
     private val MULTISPACE_REGEX = Regex("\\s+")
+    private val LEADING_SINGLE_DOT_REGEX =
+        Regex("^(?:\\.(?!\\.)|[·•])(?:\\s*(?=[\\p{L}])|\\s+(?=\\.\\.\\.|…))")
 
     /**
      * Cleans raw comic OCR text by rejoining words split across lines with a hyphen
      * (ASCII hyphen, Unicode hyphens, en-dash, or soft hyphen) including ALL CAPS hyphen-space
-     * splits such as "IMPOS- SIBLE", and normalizing line breaks and whitespace without breaking
-     * true hyphenated compounds such as "SPIDER-MAN" or "well-known".
+     * splits such as "IMPOS- SIBLE", normalizing line breaks and whitespace without breaking
+     * true hyphenated compounds such as "SPIDER-MAN" or "well-known", and stripping stray
+     * leading single-dot/bullet noise (e.g. ".SERIOUSLY" -> "SERIOUSLY") while keeping "..." intact.
      */
     fun cleanComicOcrText(rawText: String): String {
         if (rawText.isBlank()) return ""
@@ -588,6 +723,7 @@ object ImageAnalysis {
             .replace(LINEBREAK_REGEX, " ")
             .replace(MULTISPACE_REGEX, " ")
             .trim()
+            .replace(LEADING_SINGLE_DOT_REGEX, "")
     }
 
     /**
@@ -642,11 +778,33 @@ object ImageAnalysis {
     }
 
     /**
+     * Splits a horizontal strip (width x height) into overlapping sub-cells (default 2x2 with
+     * 16% overlap) for Pass-2 zoomed sub-cell OCR rescue of tiny comic or book lettering.
+     * Each entry is intArrayOf(left, top, right, bottom) clamped cleanly inside 0..width and 0..height.
+     */
+    fun buildSubZoomCells(
+        width: Int,
+        height: Int,
+        cols: Int = 2,
+        rows: Int = 2,
+        overlapFrac: Float = 0.16f
+    ): List<IntArray> {
+        return buildOverlappingTiles(
+            width = width,
+            height = height,
+            cols = cols,
+            rows = rows,
+            overlapFrac = overlapFrac
+        )
+    }
+
+    /**
      * Zero-copy fast empty-region skip: samples a 24x24 grid directly inside the given region of
      * bitmap using bulk row getPixels calls (no sub-bitmap allocation, no getPixel loops), checking
      * short 2-4px horizontal and vertical neighbor deltas for both fast luminance (>= 28) and max
-     * RGB channel delta (>= 30). Returns true when edgeDensity >= 0.006f so small bubbles and
-     * colored narration boxes are preserved while blank margins are skipped cleanly.
+     * RGB channel delta (>= 30). Immediately returns true if any 4x4 sub-block reaches at least
+     * 2 contrast transitions so large black letterbox bars never dilute local text activity below
+     * the global edgeDensity >= 0.006f threshold.
      */
     fun hasTextActivityInRegion(
         bitmap: Bitmap,
@@ -673,6 +831,7 @@ object ImageAnalysis {
         val dy = min(regionH - 1, (regionH / 240).coerceIn(2, 4)).coerceAtLeast(1)
         val stripRows = dy + 1
         val stripBuf = IntArray(regionW * stripRows)
+        val subBlockTransitions = IntArray(16)
 
         var transitions = 0
         var pairs = 0
@@ -692,6 +851,7 @@ object ImageAnalysis {
             }
             val baseRowOffset = baseRowIdx * regionW
             val vertRowOffset = vertNeighborRowIdx * regionW
+            val subRowOffset = (gy / 6) * 4
 
             for (gx in 0 until grid) {
                 val localX = (((gx * 2 + 1) * regionW) / (grid * 2)).coerceIn(0, regionW - 1)
@@ -700,17 +860,22 @@ object ImageAnalysis {
                 } else {
                     (localX - dx).coerceAtLeast(0)
                 }
+                val blockIdx = subRowOffset + (gx / 6)
 
                 val px = stripBuf[baseRowOffset + localX]
                 val pxH = stripBuf[baseRowOffset + neighborX]
                 if (hasContrastDelta(px, pxH)) {
                     transitions++
+                    subBlockTransitions[blockIdx]++
+                    if (subBlockTransitions[blockIdx] >= 2) return true
                 }
                 pairs++
 
                 val pxV = stripBuf[vertRowOffset + localX]
                 if (hasContrastDelta(px, pxV)) {
                     transitions++
+                    subBlockTransitions[blockIdx]++
+                    if (subBlockTransitions[blockIdx] >= 2) return true
                 }
                 pairs++
             }
@@ -789,6 +954,630 @@ object ImageAnalysis {
         bBottom: Int
     ): Boolean {
         return boxOverlapRatio(aLeft, aTop, aRight, aBottom, bLeft, bTop, bRight, bBottom) >= 0.45f
+    }
+
+    /**
+     * Tecnologia 1: Fast connected-components white speech-bubble and narration-box detector
+     * operating directly on a 1-byte grayscale luma grid using flat primitive arrays (zero boxing).
+     * Finds 4-connected bright regions (luma >= 205), filters by relative area (0.25%..28%),
+     * minimum dimensions (width >= 8, height >= 6), outer-border exclusion (rejects regions
+     * touching 2 or more outer image borders simultaneously), and internal dark-ink verification
+     * (luma < 140, ink ratio between 2% and 55% inside the horizontal white span of each inset
+     * row) so empty white skies, shirts, or margins are rejected while bubbles with dark comic
+     * lettering pass cleanly.
+     * Returns at most 16 best regions as intArrayOf(left, top, right, bottom) sorted top-to-bottom.
+     */
+    internal fun findWhiteBubbleRegionsFromLuma(
+        luma: ByteArray,
+        width: Int,
+        height: Int
+    ): List<IntArray> {
+        if (width < 8 || height < 6) return emptyList()
+        val totalPixels = width * height
+        if (totalPixels <= 0 || luma.size < totalPixels) return emptyList()
+
+        val minArea = max(1, (totalPixels * 0.0025f).toInt())
+        val maxArea = (totalPixels * 0.28f).toInt()
+        if (maxArea < minArea) return emptyList()
+
+        val visited = ByteArray(totalPixels)
+        var qCap = min(totalPixels, 4096).coerceAtLeast(16)
+        var queue = IntArray(qCap)
+
+        val candidateBoxes = ArrayList<IntArray>()
+        var candidateScores = IntArray(32)
+        var candidateCount = 0
+
+        for (startY in 0 until height) {
+            val startRowOffset = startY * width
+            for (startX in 0 until width) {
+                val startIdx = startRowOffset + startX
+                if (visited[startIdx] != 0.toByte()) continue
+                if ((luma[startIdx].toInt() and 0xFF) < 205) continue
+
+                visited[startIdx] = 1
+                var qHead = 0
+                var qTail = 1
+                var qCount = 1
+                queue[0] = startIdx
+
+                var minX = startX
+                var maxX = startX
+                var minY = startY
+                var maxY = startY
+                var compArea = 0
+
+                while (qCount > 0) {
+                    val curr = queue[qHead]
+                    qHead++
+                    if (qHead == qCap) qHead = 0
+                    qCount--
+
+                    compArea++
+                    val cy = curr / width
+                    val cx = curr - cy * width
+                    if (cx < minX) minX = cx
+                    if (cx > maxX) maxX = cx
+                    if (cy < minY) minY = cy
+                    if (cy > maxY) maxY = cy
+
+                    for (dir in 0 until 4) {
+                        val nx: Int
+                        val ny: Int
+                        when (dir) {
+                            0 -> {
+                                nx = cx - 1
+                                ny = cy
+                            }
+                            1 -> {
+                                nx = cx + 1
+                                ny = cy
+                            }
+                            2 -> {
+                                nx = cx
+                                ny = cy - 1
+                            }
+                            else -> {
+                                nx = cx
+                                ny = cy + 1
+                            }
+                        }
+                        if (nx < 0 || nx >= width || ny < 0 || ny >= height) continue
+                        val nIdx = ny * width + nx
+                        if (visited[nIdx] != 0.toByte()) continue
+                        if ((luma[nIdx].toInt() and 0xFF) < 205) continue
+
+                        visited[nIdx] = 1
+                        if (qCount == qCap) {
+                            val newCap = min(totalPixels, qCap * 2).coerceAtLeast(qCap + 1)
+                            val newQueue = IntArray(newCap)
+                            val firstPart = qCap - qHead
+                            if (firstPart >= qCount) {
+                                System.arraycopy(queue, qHead, newQueue, 0, qCount)
+                            } else {
+                                System.arraycopy(queue, qHead, newQueue, 0, firstPart)
+                                System.arraycopy(queue, 0, newQueue, firstPart, qCount - firstPart)
+                            }
+                            queue = newQueue
+                            qHead = 0
+                            qTail = qCount
+                            qCap = newCap
+                        }
+                        queue[qTail] = nIdx
+                        qTail++
+                        if (qTail == qCap) qTail = 0
+                        qCount++
+                    }
+                }
+
+                if (compArea < minArea || compArea > maxArea) continue
+
+                val boxW = maxX - minX + 1
+                val boxH = maxY - minY + 1
+                if (boxW < 8 || boxH < 6) continue
+
+                var bordersTouched = 0
+                if (minX == 0) bordersTouched++
+                if (maxX == width - 1) bordersTouched++
+                if (minY == 0) bordersTouched++
+                if (maxY == height - 1) bordersTouched++
+                if (bordersTouched >= 2) continue
+
+                // Crucial text-inside check: inspect dark ink (luma < 140) strictly inside the
+                // horizontal white span of each inset row so empty ovals/rects on dark panels are
+                // rejected while white bubbles containing comic text pass cleanly.
+                var interiorPixels = 0
+                var darkInkPixels = 0
+                val innerTop = minY + 1
+                val innerBottom = maxY - 1
+                for (y in innerTop..innerBottom) {
+                    val rowOffset = y * width
+                    var rowLeft = minX
+                    while (rowLeft <= maxX && (luma[rowOffset + rowLeft].toInt() and 0xFF) < 205) {
+                        rowLeft++
+                    }
+                    var rowRight = maxX
+                    while (rowRight >= rowLeft && (luma[rowOffset + rowRight].toInt() and 0xFF) < 205) {
+                        rowRight--
+                    }
+                    if (rowRight - rowLeft < 2) continue
+                    for (x in (rowLeft + 1) until rowRight) {
+                        interiorPixels++
+                        if ((luma[rowOffset + x].toInt() and 0xFF) < 140) {
+                            darkInkPixels++
+                        }
+                    }
+                }
+
+                if (interiorPixels <= 0) continue
+                val inkRatio = darkInkPixels.toFloat() / interiorPixels.toFloat()
+                if (inkRatio < 0.02f || inkRatio > 0.55f) continue
+
+                candidateBoxes.add(intArrayOf(minX, minY, maxX + 1, maxY + 1))
+                if (candidateCount == candidateScores.size) {
+                    candidateScores = candidateScores.copyOf(candidateScores.size * 2)
+                }
+                candidateScores[candidateCount] = compArea
+                candidateCount++
+            }
+        }
+
+        if (candidateCount == 0) return emptyList()
+
+        val selected = if (candidateCount <= 16) {
+            candidateBoxes
+        } else {
+            val order = IntArray(candidateCount) { it }
+            for (i in 0 until 16) {
+                var bestIdx = i
+                var bestScore = candidateScores[order[i]]
+                for (j in (i + 1) until candidateCount) {
+                    val s = candidateScores[order[j]]
+                    if (s > bestScore) {
+                        bestScore = s
+                        bestIdx = j
+                    }
+                }
+                val tmp = order[i]
+                order[i] = order[bestIdx]
+                order[bestIdx] = tmp
+            }
+            ArrayList<IntArray>(16).also { out ->
+                for (i in 0 until 16) {
+                    out.add(candidateBoxes[order[i]])
+                }
+            }
+        }
+
+        selected.sortWith(compareBy({ it[1] }, { it[0] }))
+        return selected
+    }
+
+    /**
+     * Tecnologia 1: Downsamples bitmap by 4x (or 2x if width < 480) into a tiny 1-byte luma
+     * buffer using bulk block getPixels reads and minimum-luminance pooling across each block so
+     * thin 1-2px black speech-bubble outlines are strictly preserved without leaking into white
+     * backgrounds, locates white speech bubbles and narration boxes containing dark ink via
+     * findWhiteBubbleRegionsFromLuma, and maps them back to full bitmap coordinates with +4px
+     * clamped padding.
+     */
+    fun findWhiteBubbleRegions(bitmap: Bitmap): List<Rect> {
+        val width = bitmap.width
+        val height = bitmap.height
+        if (width <= 0 || height <= 0) return emptyList()
+
+        val step = if (width < 480) 2 else 4
+        val dsW = width / step
+        val dsH = height / step
+        if (dsW < 8 || dsH < 6) return emptyList()
+
+        val luma = ByteArray(dsW * dsH)
+        val blockPixels = IntArray(width * step)
+
+        for (dy in 0 until dsH) {
+            val baseY = dy * step
+            val blockRows = min(step, height - baseY)
+            bitmap.getPixels(blockPixels, 0, width, 0, baseY, width, blockRows)
+            val dstRowOffset = dy * dsW
+            for (dx in 0 until dsW) {
+                val baseX = dx * step
+                val blockCols = min(step, width - baseX)
+                var minLuma = 255
+                for (by in 0 until blockRows) {
+                    val rowOffset = by * width + baseX
+                    for (bx in 0 until blockCols) {
+                        val px = blockPixels[rowOffset + bx]
+                        val r = (px shr 16) and 0xFF
+                        val g = (px shr 8) and 0xFF
+                        val b = px and 0xFF
+                        val v = (r * 77 + g * 150 + b * 29) shr 8
+                        if (v < minLuma) {
+                            minLuma = v
+                            if (minLuma == 0) break
+                        }
+                    }
+                    if (minLuma == 0) break
+                }
+                luma[dstRowOffset + dx] = minLuma.toByte()
+            }
+        }
+
+        val boxes = findWhiteBubbleRegionsFromLuma(luma, dsW, dsH)
+        if (boxes.isEmpty()) return emptyList()
+
+        val pad = 4
+        val result = ArrayList<Rect>(boxes.size)
+        for (b in boxes) {
+            val left = (b[0] * step - pad).coerceIn(0, width - 1)
+            val top = (b[1] * step - pad).coerceIn(0, height - 1)
+            val right = (b[2] * step + pad).coerceIn(left + 1, width)
+            val bottom = (b[3] * step + pad).coerceIn(top + 1, height)
+            result.add(Rect(left, top, right, bottom))
+        }
+        return result
+    }
+
+    /**
+     * Tecnologia 2: Computes the optimal upscale factor to bring an estimated character height up
+     * to targetCharHeightPx (clamped to 1.0f..3.5f, defaulting to 2.5f when estimatedCharHeightPx
+     * is non-positive), capped so max(srcW, srcH) * scale <= maxOutputDim.
+     */
+    fun computeTargetUpscaleForCharHeight(
+        estimatedCharHeightPx: Float,
+        srcW: Int,
+        srcH: Int,
+        targetCharHeightPx: Float = 22f,
+        maxOutputDim: Int = 1280
+    ): Float {
+        if (srcW <= 0 || srcH <= 0) return 1.0f
+        val safeTarget = targetCharHeightPx.coerceAtLeast(1f)
+        val rawScale = if (estimatedCharHeightPx <= 0f) {
+            2.5f
+        } else {
+            (safeTarget / estimatedCharHeightPx).coerceIn(1.0f, 3.5f)
+        }
+        val maxSrcDim = max(srcW, srcH)
+        if (maxOutputDim <= 0 || maxSrcDim >= maxOutputDim) return 1.0f
+        val maxAllowedScale = maxOutputDim.toFloat() / maxSrcDim.toFloat()
+        return min(rawScale, maxAllowedScale).coerceAtLeast(1.0f)
+    }
+
+    private fun lanczos3Weight(x: Double): Double {
+        val ax = abs(x)
+        if (ax < 1e-9) return 1.0
+        if (ax >= 3.0) return 0.0
+        val piX = PI * ax
+        val piX3 = piX / 3.0
+        return (sin(piX) / piX) * (sin(piX3) / piX3)
+    }
+
+    private fun buildLanczos3AxisTable(srcLen: Int, dstLen: Int): Pair<IntArray, IntArray> {
+        val indices = IntArray(dstLen * 6)
+        val weights = IntArray(dstLen * 6)
+        val rawW = DoubleArray(6)
+        val ratio = srcLen.toDouble() / dstLen.toDouble()
+        val maxSrc = srcLen - 1
+
+        for (i in 0 until dstLen) {
+            val srcCenter = (i + 0.5) * ratio - 0.5
+            val base = floor(srcCenter).toInt() - 2
+            var wSum = 0.0
+            for (k in 0 until 6) {
+                val tap = base + k
+                val w = lanczos3Weight(srcCenter - tap)
+                rawW[k] = w
+                wSum += w
+            }
+
+            val outBase = i * 6
+            if (abs(wSum) < 1e-9) {
+                val nearest = srcCenter.roundToInt().coerceIn(0, maxSrc)
+                for (k in 0 until 6) {
+                    indices[outBase + k] = nearest
+                    weights[outBase + k] = if (k == 0) 1024 else 0
+                }
+            } else {
+                val invSum = 1024.0 / wSum
+                var intSum = 0
+                var maxTapK = 0
+                var maxTapW = Int.MIN_VALUE
+                for (k in 0 until 6) {
+                    val clampedTap = (base + k).coerceIn(0, maxSrc)
+                    val q = (rawW[k] * invSum).roundToInt()
+                    indices[outBase + k] = clampedTap
+                    weights[outBase + k] = q
+                    intSum += q
+                    if (q > maxTapW) {
+                        maxTapW = q
+                        maxTapK = k
+                    }
+                }
+                weights[outBase + maxTapK] += (1024 - intSum)
+            }
+        }
+        return indices to weights
+    }
+
+    /**
+     * Tecnologia 2: Separable fixed-point 6-tap Lanczos-3 (a = 3) upscaler operating directly on a
+     * 1-byte grayscale ByteArray (zero Bitmap allocation, zero floating-point math in pixel loops).
+     * Precomputed fixed-point weights are normalized per output coordinate to exact sum 1024 so
+     * flat areas remain bit-exact while step edges stay crisp; every output pixel is clamped to
+     * 0..255.
+     */
+    internal fun upscaleGrayscaleLanczos3(
+        srcLuma: ByteArray,
+        srcW: Int,
+        srcH: Int,
+        dstW: Int,
+        dstH: Int
+    ): ByteArray {
+        if (srcW <= 0 || srcH <= 0 || dstW <= 0 || dstH <= 0) return ByteArray(0)
+        val srcSize = srcW * srcH
+        if (srcLuma.size < srcSize) return ByteArray(0)
+        if (dstW == srcW && dstH == srcH) return srcLuma.copyOf(srcSize)
+
+        val temp: ByteArray = if (dstW == srcW) {
+            srcLuma
+        } else {
+            val (xIdx, xW) = buildLanczos3AxisTable(srcW, dstW)
+            val horiz = ByteArray(dstW * srcH)
+            for (y in 0 until srcH) {
+                val srcRow = y * srcW
+                val dstRow = y * dstW
+                for (x in 0 until dstW) {
+                    val base = x * 6
+                    val acc =
+                        (srcLuma[srcRow + xIdx[base]].toInt() and 0xFF) * xW[base] +
+                            (srcLuma[srcRow + xIdx[base + 1]].toInt() and 0xFF) * xW[base + 1] +
+                            (srcLuma[srcRow + xIdx[base + 2]].toInt() and 0xFF) * xW[base + 2] +
+                            (srcLuma[srcRow + xIdx[base + 3]].toInt() and 0xFF) * xW[base + 3] +
+                            (srcLuma[srcRow + xIdx[base + 4]].toInt() and 0xFF) * xW[base + 4] +
+                            (srcLuma[srcRow + xIdx[base + 5]].toInt() and 0xFF) * xW[base + 5]
+                    val v = (acc + 512) shr 10
+                    horiz[dstRow + x] = (if (v < 0) 0 else if (v > 255) 255 else v).toByte()
+                }
+            }
+            horiz
+        }
+
+        if (dstH == srcH) return temp
+
+        val (yIdx, yW) = buildLanczos3AxisTable(srcH, dstH)
+        val dst = ByteArray(dstW * dstH)
+        for (y in 0 until dstH) {
+            val base = y * 6
+            val r0 = yIdx[base] * dstW
+            val r1 = yIdx[base + 1] * dstW
+            val r2 = yIdx[base + 2] * dstW
+            val r3 = yIdx[base + 3] * dstW
+            val r4 = yIdx[base + 4] * dstW
+            val r5 = yIdx[base + 5] * dstW
+            val w0 = yW[base]
+            val w1 = yW[base + 1]
+            val w2 = yW[base + 2]
+            val w3 = yW[base + 3]
+            val w4 = yW[base + 4]
+            val w5 = yW[base + 5]
+            val dstRow = y * dstW
+            for (x in 0 until dstW) {
+                val acc =
+                    (temp[r0 + x].toInt() and 0xFF) * w0 +
+                        (temp[r1 + x].toInt() and 0xFF) * w1 +
+                        (temp[r2 + x].toInt() and 0xFF) * w2 +
+                        (temp[r3 + x].toInt() and 0xFF) * w3 +
+                        (temp[r4 + x].toInt() and 0xFF) * w4 +
+                        (temp[r5 + x].toInt() and 0xFF) * w5
+                val v = (acc + 512) shr 10
+                dst[dstRow + x] = (if (v < 0) 0 else if (v > 255) 255 else v).toByte()
+            }
+        }
+        return dst
+    }
+
+    /**
+     * Tecnologia 2: In-place crop autocontrast using a 256-bin histogram. Finds the low and high
+     * percentile luma bounds (default 1.5% and 98.5%), and when high - low >= 16 stretches the
+     * luma array in-place via a 256-byte LUT so faint or blurry lettering turns crisp black on
+     * pure white.
+     */
+    internal fun applyCropAutocontrast(luma: ByteArray, cutoffPercent: Float = 0.015f) {
+        val n = luma.size
+        if (n <= 0) return
+
+        val safeCutoff = cutoffPercent.coerceIn(0f, 0.25f)
+        val histogram = IntArray(256)
+        for (i in 0 until n) {
+            histogram[luma[i].toInt() and 0xFF]++
+        }
+
+        val lowThreshold = (n * safeCutoff).toInt()
+        val highThreshold = (n * (1f - safeCutoff)).toInt().coerceAtLeast(lowThreshold + 1)
+
+        var cumulative = 0
+        var low = 0
+        for (i in 0..255) {
+            cumulative += histogram[i]
+            if (cumulative > lowThreshold) {
+                low = i
+                break
+            }
+        }
+
+        cumulative = 0
+        var high = 255
+        for (i in 0..255) {
+            cumulative += histogram[i]
+            if (cumulative >= highThreshold) {
+                high = i
+                break
+            }
+        }
+
+        if (high - low < 16 || (low == 0 && high == 255)) return
+
+        val lut = ByteArray(256) { idx ->
+            stretchContrastLuma(idx, low, high).toByte()
+        }
+        for (i in 0 until n) {
+            luma[i] = lut[luma[i].toInt() and 0xFF]
+        }
+    }
+
+    /**
+     * Tecnologia 2: Pads a 1-byte grayscale luma image with a pure white (255) border of padPx
+     * pixels on all sides, rounding output width and height up to even dimensions for NV21
+     * compatibility and copying srcLuma at (padPx, padPx).
+     */
+    internal fun padLumaWithWhiteBorder(
+        srcLuma: ByteArray,
+        srcW: Int,
+        srcH: Int,
+        padPx: Int
+    ): Triple<ByteArray, Int, Int> {
+        val safeW = srcW.coerceAtLeast(0)
+        val safeH = srcH.coerceAtLeast(0)
+        val safePad = padPx.coerceAtLeast(0)
+        if (safeW == 0 || safeH == 0 || srcLuma.size < safeW * safeH) {
+            return Triple(ByteArray(0), 0, 0)
+        }
+
+        val paddedW = (safeW + safePad * 2 + 1) and 1.inv()
+        val paddedH = (safeH + safePad * 2 + 1) and 1.inv()
+        val padded = ByteArray(paddedW * paddedH)
+        padded.fill(255.toByte())
+
+        for (y in 0 until safeH) {
+            System.arraycopy(
+                srcLuma,
+                y * safeW,
+                padded,
+                (y + safePad) * paddedW + safePad,
+                safeW
+            )
+        }
+        return Triple(padded, paddedW, paddedH)
+    }
+
+    data class PaddedNv21Buffer(
+        val nv21: ByteArray,
+        val width: Int,
+        val height: Int,
+        val scaleX: Float,
+        val scaleY: Float,
+        val padLeft: Int,
+        val padTop: Int
+    ) {
+        override fun equals(other: Any?): Boolean {
+            if (this === other) return true
+            if (other !is PaddedNv21Buffer) return false
+            return width == other.width &&
+                height == other.height &&
+                scaleX == other.scaleX &&
+                scaleY == other.scaleY &&
+                padLeft == other.padLeft &&
+                padTop == other.padTop &&
+                nv21.contentEquals(other.nv21)
+        }
+
+        override fun hashCode(): Int {
+            var result = nv21.contentHashCode()
+            result = 31 * result + width
+            result = 31 * result + height
+            result = 31 * result + scaleX.hashCode()
+            result = 31 * result + scaleY.hashCode()
+            result = 31 * result + padLeft
+            result = 31 * result + padTop
+            return result
+        }
+    }
+
+    /**
+     * Tecnologia 2: Builds a ready-to-use NV21 OCR buffer with zero extra Bitmap allocations:
+     * extracts 1-byte luma via bulk chunk getPixels, upscales with separable fixed-point Lanczos-3
+     * to even dimensions, applies crop autocontrast (if enabled), sharpens the Y plane (if
+     * sharpenAmountPercent > 0), adds a pure white quiet-zone margin via padLumaWithWhiteBorder,
+     * and appends neutral UV = 128 chroma bytes.
+     */
+    fun buildLanczos3Nv21WithWhitePadding(
+        bitmap: Bitmap,
+        scale: Float,
+        padPx: Int = 24,
+        sharpenAmountPercent: Int = 75,
+        applyAutocontrast: Boolean = true
+    ): PaddedNv21Buffer {
+        val srcW = bitmap.width
+        val srcH = bitmap.height
+        if (srcW <= 0 || srcH <= 0) {
+            return PaddedNv21Buffer(
+                nv21 = ByteArray(0),
+                width = 0,
+                height = 0,
+                scaleX = 1f,
+                scaleY = 1f,
+                padLeft = 0,
+                padTop = 0
+            )
+        }
+
+        val srcLuma = ByteArray(srcW * srcH)
+        val chunkRows = min(64, srcH)
+        val chunkPixels = IntArray(srcW * chunkRows)
+        var y = 0
+        while (y < srcH) {
+            val rowsToRead = min(chunkRows, srcH - y)
+            bitmap.getPixels(chunkPixels, 0, srcW, 0, y, srcW, rowsToRead)
+            val count = srcW * rowsToRead
+            val dstOffset = y * srcW
+            for (i in 0 until count) {
+                val px = chunkPixels[i]
+                val r = (px shr 16) and 0xFF
+                val g = (px shr 8) and 0xFF
+                val b = px and 0xFF
+                srcLuma[dstOffset + i] = ((r * 77 + g * 150 + b * 29) shr 8).toByte()
+            }
+            y += rowsToRead
+        }
+
+        val safeScale = scale.coerceAtLeast(1.0f)
+        val rawDstW = (srcW * safeScale).roundToInt().coerceAtLeast(srcW)
+        val rawDstH = (srcH * safeScale).roundToInt().coerceAtLeast(srcH)
+        val dstW = ((rawDstW + 1) and 1.inv()).coerceAtLeast(2)
+        val dstH = ((rawDstH + 1) and 1.inv()).coerceAtLeast(2)
+        val scaleX = dstW.toFloat() / srcW.toFloat()
+        val scaleY = dstH.toFloat() / srcH.toFloat()
+
+        val upscaled = if (dstW == srcW && dstH == srcH) {
+            srcLuma
+        } else {
+            upscaleGrayscaleLanczos3(srcLuma, srcW, srcH, dstW, dstH)
+        }
+
+        if (applyAutocontrast) {
+            applyCropAutocontrast(upscaled)
+        }
+
+        if (sharpenAmountPercent > 0) {
+            sharpenNv21YPlane(upscaled, dstW, dstH, sharpenAmountPercent)
+        }
+
+        val safePad = padPx.coerceAtLeast(0)
+        val (paddedLuma, paddedW, paddedH) = padLumaWithWhiteBorder(upscaled, dstW, dstH, safePad)
+        val ySize = paddedW * paddedH
+        val uvSize = ((paddedW + 1) / 2) * 2 * ((paddedH + 1) / 2)
+        val nv21 = ByteArray(ySize + uvSize)
+        System.arraycopy(paddedLuma, 0, nv21, 0, ySize)
+        nv21.fill(128.toByte(), ySize, nv21.size)
+
+        return PaddedNv21Buffer(
+            nv21 = nv21,
+            width = paddedW,
+            height = paddedH,
+            scaleX = scaleX,
+            scaleY = scaleY,
+            padLeft = safePad,
+            padTop = safePad
+        )
     }
 
     internal fun luminance(color: Int): Int {

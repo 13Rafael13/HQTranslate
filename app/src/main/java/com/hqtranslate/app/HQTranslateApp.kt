@@ -9,6 +9,7 @@ import com.hqtranslate.app.data.ReaderProfileRepository
 import com.hqtranslate.app.memory.RamManager
 import com.hqtranslate.app.translation.ContextMemory
 import com.hqtranslate.app.translation.FastOfflineTranslator
+import com.hqtranslate.app.translation.FrequencyLearner
 import com.hqtranslate.app.translation.MiniLlmRevisor
 
 /**
@@ -25,6 +26,7 @@ class HQTranslateApp : Application() {
     val phraseCache: PhraseCacheRepository by lazy { PhraseCacheRepository(this) }
     val readerProfiles: ReaderProfileRepository by lazy { ReaderProfileRepository(this) }
     val contextMemory: ContextMemory by lazy { ContextMemory() }
+    val frequencyLearner: FrequencyLearner by lazy { FrequencyLearner(this) }
     val ocrEngine: ComicOcrEngine by ocrEngineLazy
     val fastTranslator: FastOfflineTranslator by fastTranslatorLazy
     val miniLlmRevisor: MiniLlmRevisor by lazy { MiniLlmRevisor() }

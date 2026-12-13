@@ -144,7 +144,10 @@ class FastOfflineTranslator {
         text: String,
         glossary: List<GlossaryEntry>,
         sourceLangCode: String = "en",
-        phraseCache: PhraseCacheRepository? = null
+        phraseCache: PhraseCacheRepository? = null,
+        allowCacheWrite: Boolean = true,
+        useDeepMultiPass: Boolean = false,
+        previousEnContext: String? = null
     ): TranslationOutcome {
         if (text.isBlank()) return TranslationOutcome("", translatedOk = true)
         val lang = normalizeLangCode(sourceLangCode)
@@ -154,30 +157,74 @@ class FastOfflineTranslator {
         val (protectedInput, tokenMap) = protectGlossaryTerms(text, glossary)
         val hasGlossaryMatch = tokenMap.isNotEmpty()
 
+        // 0 ms natural PT-BR phrasebook & hard idioms dictionary hit for English
+        if (lang == "en") {
+            ComicIdiomsDictionary.lookupExactPhrase(protectedInput)?.let { exactPt ->
+                val restoredExact = restoreGlossaryTerms(exactPt, tokenMap)
+                return TranslationOutcome(text = restoredExact, translatedOk = true)
+            }
+        }
+
         // Ideia 3: 0 ms persistent phrase cache hit (only when no active glossary entry matches)
         if (!hasGlossaryMatch) {
             phraseCache?.get(lang, text)?.let { cached ->
-                return TranslationOutcome(text = cached, translatedOk = true)
+                val cleanCached = if (lang == "en") {
+                    ComicIdiomsDictionary.fixLiteralPortugueseMistakes(text, cached)
+                } else {
+                    cached
+                }
+                return TranslationOutcome(text = cleanCached, translatedOk = true)
             }
         }
 
         val normalizedInput = normalizeComicCaseForTranslation(protectedInput)
-        var succeeded = false
-        val rawTranslated = runCatching {
-            getOrCreateTranslator(lang).translate(normalizedInput).await().also {
-                succeeded = true
+        val wordCount = countWords(protectedInput)
+        val shouldRunDeep = lang == "en" && (useDeepMultiPass || wordCount <= 4)
+        val translator = getOrCreateTranslator(lang)
+
+        val (rawTranslated, succeeded) = if (shouldRunDeep) {
+            deepTranslateWithConsensus(
+                translator = translator,
+                originalEn = protectedInput,
+                normalizedInput = normalizedInput,
+                previousEnContext = previousEnContext
+            )
+        } else {
+            var ok = false
+            val pass1 = runCatching {
+                translator.translate(normalizedInput).await().also { ok = true }
+            }.getOrElse { text }
+            if (ok && lang == "en" && looksUntranslatedOrSuspicious(protectedInput, pass1)) {
+                deepTranslateWithConsensus(
+                    translator = translator,
+                    originalEn = protectedInput,
+                    normalizedInput = normalizedInput,
+                    previousEnContext = previousEnContext,
+                    initialPass1 = pass1
+                )
+            } else {
+                val fixed = if (ok && lang == "en") {
+                    ComicIdiomsDictionary.fixLiteralPortugueseMistakes(protectedInput, pass1)
+                } else {
+                    pass1
+                }
+                fixed to ok
             }
-        }.getOrElse {
-            text
         }
+
         val restored = if (succeeded) {
-            restoreGlossaryTerms(rawTranslated, tokenMap)
+            val withTerms = restoreGlossaryTerms(rawTranslated, tokenMap)
+            if (lang == "en") {
+                ComicIdiomsDictionary.fixLiteralPortugueseMistakes(text, withTerms)
+            } else {
+                withTerms
+            }
         } else {
             text
         }
 
-        // Only cache clean translations where comic-specific glossary didn't override terms
-        if (succeeded && !hasGlossaryMatch && restored.isNotBlank()) {
+        // Only cache clean translations when permitted by PhraseCacheMode and no glossary overrode terms
+        if (succeeded && allowCacheWrite && !hasGlossaryMatch && restored.isNotBlank()) {
             phraseCache?.put(lang, text, restored)
         }
         return TranslationOutcome(text = restored, translatedOk = succeeded)
@@ -187,14 +234,110 @@ class FastOfflineTranslator {
         text: String,
         glossary: List<GlossaryEntry>,
         sourceLangCode: String = "en",
-        phraseCache: PhraseCacheRepository? = null
+        phraseCache: PhraseCacheRepository? = null,
+        allowCacheWrite: Boolean = true,
+        useDeepMultiPass: Boolean = false,
+        previousEnContext: String? = null
     ): String {
         return translateWithStatus(
             text = text,
             glossary = glossary,
             sourceLangCode = sourceLangCode,
-            phraseCache = phraseCache
+            phraseCache = phraseCache,
+            allowCacheWrite = allowCacheWrite,
+            useDeepMultiPass = useDeepMultiPass,
+            previousEnContext = previousEnContext
         ).text
+    }
+
+    /**
+     * Multi-pass heavy re-translation on the offline ML Kit model for repeated, short/ambiguous
+     * (<= 4 words like "THAT WAS" / "AND THEN" / "QUICKLY NOW"), or suspicious Pass 1 outputs:
+     *  - Pass 1: Normalized sentence
+     *  - Pass 2: Context-augmented sentence (previous bubble or "She said: <norm>." framing)
+     *  - Pass 3: Lowercase/punctuation-adjusted variant if Pass 1 and Pass 2 disagree or look untranslated
+     */
+    internal suspend fun deepTranslateWithConsensus(
+        translator: Translator,
+        originalEn: String,
+        normalizedInput: String,
+        previousEnContext: String? = null,
+        initialPass1: String? = null
+    ): Pair<String, Boolean> {
+        val pass1Raw = if (initialPass1 != null) {
+            initialPass1
+        } else {
+            runCatching { translator.translate(normalizedInput).await() }.getOrElse {
+                return originalEn to false
+            }
+        }
+        val pass1Fixed = ComicIdiomsDictionary.fixLiteralPortugueseMistakes(originalEn, pass1Raw)
+        val candidates = mutableListOf<String>()
+        if (pass1Fixed.isNotBlank()) {
+            candidates.add(pass1Fixed)
+        }
+
+        // Pass 2: Context-augmented translation
+        val pass2Raw = runCatching {
+            if (!previousEnContext.isNullOrBlank()) {
+                val prevNorm = normalizeComicCaseForTranslation(previousEnContext.trim())
+                val combined = translator.translate("$prevNorm\n$normalizedInput").await()
+                val lines = combined.lines().map { it.trim() }.filter { it.isNotBlank() }
+                if (lines.size >= 2) lines.last() else null
+            } else {
+                val origHadPeriod = normalizedInput.trimEnd().endsWith(".")
+                val framedInput = buildString {
+                    append("She said: ")
+                    append(normalizedInput.trim())
+                    val lastCh = normalizedInput.trim().lastOrNull()
+                    if (lastCh != '.' && lastCh != '!' && lastCh != '?') {
+                        append('.')
+                    }
+                }
+                val framedPt = translator.translate(framedInput).await()
+                stripFramingPrefix(framedPt, stripTrailingPeriod = !origHadPeriod)
+            }
+        }.getOrNull()
+
+        val pass2Fixed = pass2Raw
+            ?.takeIf { it.isNotBlank() }
+            ?.let { ComicIdiomsDictionary.fixLiteralPortugueseMistakes(originalEn, it) }
+        if (!pass2Fixed.isNullOrBlank()) {
+            candidates.add(pass2Fixed)
+        }
+
+        // Pass 3: Lowercase/exclamation-adjusted variant if Pass 1 and Pass 2 disagree or match English verbatim
+        val pass1And2Agree = !pass2Fixed.isNullOrBlank() &&
+            normalizeForConsensus(pass1Fixed) == normalizeForConsensus(pass2Fixed)
+        val pass1Suspicious = looksUntranslatedOrSuspicious(originalEn, pass1Fixed)
+
+        if (!pass1And2Agree || pass1Suspicious) {
+            val trimmedNorm = normalizedInput.trim()
+            val lastChar = trimmedNorm.lastOrNull()
+            val addedExclamation = lastChar != '.' && lastChar != '!' && lastChar != '?'
+            val variantInput = if (addedExclamation) {
+                "${trimmedNorm.lowercase(Locale.ROOT)}!"
+            } else {
+                trimmedNorm.trimEnd('.', '!', '?').lowercase(Locale.ROOT)
+            }
+            if (variantInput.isNotBlank() && variantInput != normalizedInput) {
+                val pass3Raw = runCatching { translator.translate(variantInput).await() }.getOrNull()
+                if (!pass3Raw.isNullOrBlank()) {
+                    val cleanedPass3 = if (addedExclamation && pass3Raw.endsWith("!")) {
+                        pass3Raw.dropLast(1).trim()
+                    } else {
+                        pass3Raw.trim()
+                    }
+                    val pass3Fixed = ComicIdiomsDictionary.fixLiteralPortugueseMistakes(originalEn, cleanedPass3)
+                    if (pass3Fixed.isNotBlank()) {
+                        candidates.add(pass3Fixed)
+                    }
+                }
+            }
+        }
+
+        val best = selectBestTranslationCandidate(originalEn, candidates)
+        return best to true
     }
 
     /**
@@ -260,9 +403,164 @@ class FastOfflineTranslator {
     companion object {
         private val PLACEHOLDER_REGEX = Regex("HQTERM\\d+X")
         private val PLACEHOLDER_INDEX_REGEX = Regex("HQTERM(\\d+)X", RegexOption.IGNORE_CASE)
+        private val WHITESPACE_REGEX = Regex("\\s+")
+        private val NON_WORD_REGEX = Regex("[^\\p{L}\\p{N}'\\s]")
         private val ENGLISH_PRONOUN_I_REGEX = Regex(
             "(?<![\\p{L}\\p{N}_'’])i(?:(?=['’](?:m|ve|ll|d)(?![\\p{L}\\p{N}_]))|(?![\\p{L}\\p{N}_'’]))"
         )
+        private val FRAMING_PREFIX_REGEX = Regex(
+            "^(?:ela|ele)\\s+(?:disse|falou)\\s*:?\\s*|^(?:disse|falou)\\s+(?:ela|ele)\\s*:?\\s*|^she\\s+said\\s*:?\\s*",
+            RegexOption.IGNORE_CASE
+        )
+
+        private val ENGLISH_ONLY_MARKERS: Set<String> = setOf(
+            "the", "that", "was", "were", "and", "then", "with", "you", "your", "are", "not",
+            "have", "this", "what", "from", "they", "would", "could", "should", "going",
+            "right", "now", "don't", "you're", "it's", "i'm", "can't", "won't", "aren't",
+            "seriously", "quickly", "careful", "goodbye", "working", "tired", "bath"
+        )
+
+        private val PORTUGUESE_NATURAL_WORDS: Set<String> = setOf(
+            "não", "você", "que", "com", "para", "pra", "uma", "isso", "aquilo", "então",
+            "agora", "rápido", "vai", "tá", "tô", "foi", "sério", "cuidado", "como", "por",
+            "dos", "das", "nos", "nas", "pelo", "pela", "mais", "muito", "bem", "aqui",
+            "ali", "já", "só", "até", "mas", "nem", "sem", "tudo", "nada", "quando", "onde",
+            "porque", "quem", "qual", "estou", "está", "estão", "fazer", "falar", "dizer",
+            "saber", "poder", "deixa", "espera", "calma", "tempo", "moleza", "sorte",
+            "tchau", "banho", "carros", "precisa", "clube", "cansado", "trabalhando"
+        )
+
+        private const val PT_DIACRITICS = "áàâãéêíóôõúçÁÀÂÃÉÊÍÓÔÕÚÇ"
+
+        private fun countWords(text: String): Int {
+            return text.trim().split(WHITESPACE_REGEX).count { it.isNotBlank() }
+        }
+
+        private fun normalizeForConsensus(text: String): String {
+            return NON_WORD_REGEX.replace(
+                text.replace('’', '\'').replace('‘', '\'').lowercase(Locale.ROOT),
+                " "
+            )
+                .replace(WHITESPACE_REGEX, " ")
+                .trim()
+        }
+
+        internal fun stripFramingPrefix(translatedPt: String, stripTrailingPeriod: Boolean): String {
+            var cleaned = FRAMING_PREFIX_REGEX.replace(translatedPt.trim(), "").trim()
+            if ((cleaned.startsWith('"') && cleaned.endsWith('"')) ||
+                (cleaned.startsWith('“') && cleaned.endsWith('”')) ||
+                (cleaned.startsWith('«') && cleaned.endsWith('»'))
+            ) {
+                if (cleaned.length >= 2) {
+                    cleaned = cleaned.substring(1, cleaned.length - 1).trim()
+                }
+            }
+            if (stripTrailingPeriod && cleaned.endsWith(".") && !cleaned.endsWith("...")) {
+                cleaned = cleaned.dropLast(1).trimEnd()
+            }
+            return cleaned
+        }
+
+        internal fun looksUntranslatedOrSuspicious(originalEn: String, candidatePt: String): Boolean {
+            val normOrig = normalizeForConsensus(originalEn)
+            val normCand = normalizeForConsensus(candidatePt)
+            if (normCand.isEmpty()) return true
+            if (normOrig.length >= 2 && normCand == normOrig) return true
+            val candTokens = normCand.split(" ").filter { it.isNotBlank() }
+            val englishHits = candTokens.count { it in ENGLISH_ONLY_MARKERS }
+            if (candTokens.isNotEmpty() && englishHits * 2 >= candTokens.size) return true
+            if (normOrig.length >= 6 && normCand.length < normOrig.length * 0.35f) return true
+            return false
+        }
+
+        /**
+         * Pure JVM-testable selector that ranks multi-pass offline translation candidates,
+         * rejecting untranslated English fallbacks or garbled fragments and preferring
+         * natural Brazilian Portuguese consensus translations.
+         */
+        internal fun selectBestTranslationCandidate(
+            originalEn: String,
+            candidates: List<String>
+        ): String {
+            val cleaned = candidates
+                .map { ComicIdiomsDictionary.fixLiteralPortugueseMistakes(originalEn, it.trim()) }
+                .filter { it.isNotBlank() }
+            if (cleaned.isEmpty()) return originalEn
+            if (cleaned.size == 1) return cleaned.first()
+
+            val normOrig = normalizeForConsensus(originalEn)
+            val origHasLetters = normOrig.count { it.isLetter() } >= 2
+            val origEndsQ = originalEn.trim().endsWith("?")
+            val origEndsEx = originalEn.trim().endsWith("!")
+
+            // Count consensus votes per normalized candidate
+            val votes = HashMap<String, Int>()
+            for (cand in cleaned) {
+                val key = normalizeForConsensus(cand)
+                votes[key] = (votes[key] ?: 0) + 1
+            }
+
+            var bestCandidate = cleaned.first()
+            var bestScore = Int.MIN_VALUE
+
+            cleaned.forEachIndexed { idx, cand ->
+                val normCand = normalizeForConsensus(cand)
+                var score = 0
+
+                val isUntranslatedExact = origHasLetters && normCand == normOrig
+                if (isUntranslatedExact) {
+                    score -= 100
+                }
+
+                if (FRAMING_PREFIX_REGEX.containsMatchIn(cand)) {
+                    score -= 60
+                }
+
+                val candTokens = normCand.split(" ").filter { it.isNotBlank() }
+                val englishHits = candTokens.count { it in ENGLISH_ONLY_MARKERS }
+                if (englishHits >= 2) {
+                    score -= 50
+                } else if (englishHits == 1 && candTokens.size <= 3) {
+                    score -= 25
+                }
+
+                // Length sanity check against truncated/garbled or hallucinated outputs
+                if (normOrig.length >= 6 && normCand.length < (normOrig.length * 0.35f).toInt()) {
+                    score -= 35
+                } else if (normCand.length > (normOrig.length * 2.8f).toInt() + 15) {
+                    score -= 30
+                }
+
+                // Consensus bonus (only for genuine non-untranslated candidates)
+                val voteCount = votes[normCand] ?: 1
+                if (!isUntranslatedExact && englishHits == 0 && voteCount > 1) {
+                    score += (voteCount - 1) * 35
+                }
+
+                // Natural Brazilian Portuguese signals
+                val ptWordHits = candTokens.count { it in PORTUGUESE_NATURAL_WORDS }
+                if (ptWordHits > 0) {
+                    score += 18 + (ptWordHits - 1).coerceAtMost(3) * 4
+                }
+                if (cand.any { it in PT_DIACRITICS }) {
+                    score += 8
+                }
+
+                // Punctuation mood alignment
+                if (origEndsQ && cand.endsWith("?")) score += 8
+                if (origEndsEx && cand.endsWith("!")) score += 8
+
+                // Mild preference for earlier pass on exact ties
+                score += (cleaned.size - idx)
+
+                if (score > bestScore) {
+                    bestScore = score
+                    bestCandidate = cand
+                }
+            }
+
+            return bestCandidate
+        }
 
         /**
          * Normalizes classic ALL CAPS comic-book lettering into natural sentence case
