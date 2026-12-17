@@ -14,6 +14,7 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.tasks.await
 import java.nio.ByteBuffer
+import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
@@ -153,6 +154,362 @@ class ComicOcrEngine {
             useCoarseGrid = false,
             preferredAutoScript = preferredAutoScript,
             enableVirtualZoom = true
+        )
+    }
+
+    /**
+     * Ultra-fast single-pass OCR for an individual comic panel or sector:
+     * - Runs ONE direct ML Kit OCR pass on RGB InputImage.fromBitmap by default (useGrayscaleOcr = false)
+     *   so both text inside white balloons and text floating outside balloons over textured/colored art
+     *   stays crisp without Kotlin NV21 conversion overhead.
+     * - Upscales gently (1.5x, capped at 1152px max dim) only when the sector is genuinely small
+     *   (max dim < 760px) and wraps the sector in a +20px neutral quiet-zone border so glyphs touching
+     *   the left, right, top, or bottom edges are never dropped, recycling temp bitmaps in finally.
+     * - Runs targeted Lanczos-3 confidence retry only on at most 2 truly weak/tiny bubbles
+     *   (confidence < 0.68f or minLineHeightPx < 12f, capped at 960px max dim).
+     * - Skips Pass-1.5 white-bubble and Pass-2 sub-cell loops for 5x-8x faster panel streaming.
+     */
+    suspend fun detectBubblesInSectorFast(
+        sectorBitmap: Bitmap,
+        offsetX: Int,
+        offsetY: Int,
+        comicMode: DetectedComicMode,
+        filterSfx: Boolean,
+        sourceLanguageMode: SourceLanguageMode = SourceLanguageMode.AUTO,
+        useGrayscaleOcr: Boolean = false,
+        preferredAutoScript: String? = null
+    ): List<TextBubble> {
+        val srcW = sectorBitmap.width
+        val srcH = sectorBitmap.height
+        if (srcW < 2 || srcH < 2) return emptyList()
+
+        val zoomDims = computeFastSectorZoomDimensions(srcW, srcH)
+        val scaledW = zoomDims[0]
+        val scaledH = zoomDims[1]
+        val shouldUpscale = scaledW > srcW || scaledH > srcH
+
+        var upscaledBitmap: Bitmap? = null
+        val ocrBitmap = if (shouldUpscale) {
+            try {
+                Bitmap.createScaledBitmap(sectorBitmap, scaledW, scaledH, true).also {
+                    if (it !== sectorBitmap) {
+                        upscaledBitmap = it
+                    }
+                }
+            } catch (_: OutOfMemoryError) {
+                sectorBitmap
+            }
+        } else {
+            sectorBitmap
+        }
+
+        val scaleX = ocrBitmap.width.toFloat() / srcW.toFloat()
+        val scaleY = ocrBitmap.height.toFloat() / srcH.toFloat()
+
+        var paddedBitmap: Bitmap? = null
+        var quietPadPx = 0
+        val paddedOcrBitmap = try {
+            ImageAnalysis.padBitmapWithNeutralBorder(ocrBitmap, FAST_SECTOR_QUIET_PAD_PX).also {
+                if (it !== ocrBitmap) {
+                    paddedBitmap = it
+                    quietPadPx = FAST_SECTOR_QUIET_PAD_PX
+                }
+            }
+        } catch (_: OutOfMemoryError) {
+            ocrBitmap
+        }
+
+        acquireOcrSession()
+        val (rawBlocks, detectedLangCode) = try {
+            val grayscaleImage = if (useGrayscaleOcr && comicMode == DetectedComicMode.MANGA_RTL) {
+                buildGrayscaleInputImage(
+                    screenBitmap = paddedOcrBitmap,
+                    applySharpen = true,
+                    sharpenAmountPercent = DEFAULT_SHARPEN_AMOUNT_PERCENT
+                )
+            } else {
+                null
+            }
+
+            runLanguageDetectionForInput(
+                sourceLanguageMode = sourceLanguageMode,
+                fallbackBitmap = paddedOcrBitmap,
+                grayscaleImage = grayscaleImage,
+                candidateRegions = null,
+                filterSfx = filterSfx,
+                sourceWidth = srcW,
+                sourceHeight = srcH,
+                grayscaleScaleX = scaleX,
+                grayscaleScaleY = scaleY,
+                grayscalePadLeft = quietPadPx,
+                grayscalePadTop = quietPadPx,
+                fallbackScaleX = scaleX,
+                fallbackScaleY = scaleY,
+                fallbackPadLeft = quietPadPx,
+                fallbackPadTop = quietPadPx,
+                preferredAutoScript = preferredAutoScript
+            )
+        } finally {
+            releaseOcrSession()
+            paddedBitmap?.let { bmp ->
+                if (!bmp.isRecycled) {
+                    bmp.recycle()
+                }
+            }
+            upscaledBitmap?.let { bmp ->
+                if (!bmp.isRecycled) {
+                    bmp.recycle()
+                }
+            }
+        }
+
+        if (rawBlocks.isEmpty()) return emptyList()
+
+        val merged = mergeNearbyBubbleBlocks(rawBlocks, detectedLangCode)
+        val refined = if (merged.isNotEmpty()) {
+            refineWeakBubblesWithLanczos(
+                sourceBitmap = sectorBitmap,
+                bubbles = merged,
+                detectedLangCode = detectedLangCode,
+                filterSfx = filterSfx,
+                maxRetries = FAST_SECTOR_MAX_CONFIDENCE_RETRIES,
+                weakConfidenceThreshold = FAST_SECTOR_WEAK_CONFIDENCE_THRESHOLD,
+                weakLineHeightThresholdPx = FAST_SECTOR_WEAK_LINE_HEIGHT_PX,
+                maxOutputDimPx = FAST_SECTOR_RETRY_MAX_OUTPUT_DIM_PX
+            )
+        } else {
+            merged
+        }
+
+        return buildTextBubbles(
+            rawBubbles = refined,
+            sourceBitmap = sectorBitmap,
+            offsetX = offsetX,
+            offsetY = offsetY,
+            comicMode = comicMode,
+            detectedLangCode = detectedLangCode
+        )
+    }
+
+    /**
+     * High-accuracy focused OCR for 1-Tap Focused Scan and Additive Lupa, optimized for stylized
+     * manhwa fonts, colored lettering, and white-on-dark panels:
+     * - Pass A: upscales cropBitmap by 2.0x (capped at 1100px max dim), adds a +24px neutral
+     *   quiet-zone border, and runs RGB ML Kit OCR, immediately recycling temp bitmaps in finally.
+     * - Pass B: if Pass A returns empty or its average confidence is below 0.70f, checks crop mean
+     *   luminance: when dark (meanLuma < 120) runs ImageAnalysis.buildInvertedLanczosNv21 at 2.5x
+     *   with +24px padding so white/yellow/colored text on dark panels becomes black-on-white;
+     *   otherwise runs ImageAnalysis.buildLanczos3Nv21WithWhitePadding at 2.5x with +24px padding.
+     *   Keeps whichever pass yields cleaner, higher-confidence bubbles.
+     */
+    suspend fun detectBubblesFocusedAtPoint(
+        cropBitmap: Bitmap,
+        offsetX: Int,
+        offsetY: Int,
+        comicMode: DetectedComicMode,
+        filterSfx: Boolean,
+        sourceLanguageMode: SourceLanguageMode = SourceLanguageMode.AUTO,
+        preferredAutoScript: String? = null
+    ): List<TextBubble> {
+        val srcW = cropBitmap.width
+        val srcH = cropBitmap.height
+        if (srcW < 2 || srcH < 2) return emptyList()
+
+        val maxSrcDim = max(srcW, srcH)
+        val maxAllowedScaleA = FOCUSED_PASS_A_MAX_DIM_PX.toFloat() / maxSrcDim.toFloat()
+        val effectiveScaleA = min(FOCUSED_PASS_A_SCALE, maxAllowedScaleA)
+        val scaledW = if (effectiveScaleA > 1.01f) {
+            ((srcW * effectiveScaleA).roundToInt() and 1.inv()).coerceIn(2, FOCUSED_PASS_A_MAX_DIM_PX)
+        } else {
+            srcW
+        }
+        val scaledH = if (effectiveScaleA > 1.01f) {
+            ((srcH * effectiveScaleA).roundToInt() and 1.inv()).coerceIn(2, FOCUSED_PASS_A_MAX_DIM_PX)
+        } else {
+            srcH
+        }
+        val shouldUpscaleA = scaledW > srcW || scaledH > srcH
+
+        var upscaledBitmap: Bitmap? = null
+        val ocrBitmapA = if (shouldUpscaleA) {
+            try {
+                Bitmap.createScaledBitmap(cropBitmap, scaledW, scaledH, true).also {
+                    if (it !== cropBitmap) {
+                        upscaledBitmap = it
+                    }
+                }
+            } catch (_: OutOfMemoryError) {
+                cropBitmap
+            }
+        } else {
+            cropBitmap
+        }
+
+        val scaleAX = ocrBitmapA.width.toFloat() / srcW.toFloat()
+        val scaleAY = ocrBitmapA.height.toFloat() / srcH.toFloat()
+
+        var paddedBitmapA: Bitmap? = null
+        var padPxA = 0
+        val paddedOcrBitmapA = try {
+            ImageAnalysis.padBitmapWithNeutralBorder(ocrBitmapA, FOCUSED_QUIET_PAD_PX).also {
+                if (it !== ocrBitmapA) {
+                    paddedBitmapA = it
+                    padPxA = FOCUSED_QUIET_PAD_PX
+                }
+            }
+        } catch (_: OutOfMemoryError) {
+            ocrBitmapA
+        }
+
+        // Pass A: RGB 2.0x + 24px neutral quiet-zone border
+        acquireOcrSession()
+        val (passARaw, passALang) = try {
+            runLanguageDetectionForInput(
+                sourceLanguageMode = sourceLanguageMode,
+                fallbackBitmap = paddedOcrBitmapA,
+                grayscaleImage = null,
+                candidateRegions = null,
+                filterSfx = filterSfx,
+                sourceWidth = srcW,
+                sourceHeight = srcH,
+                grayscaleScaleX = scaleAX,
+                grayscaleScaleY = scaleAY,
+                grayscalePadLeft = padPxA,
+                grayscalePadTop = padPxA,
+                fallbackScaleX = scaleAX,
+                fallbackScaleY = scaleAY,
+                fallbackPadLeft = padPxA,
+                fallbackPadTop = padPxA,
+                preferredAutoScript = preferredAutoScript
+            )
+        } finally {
+            releaseOcrSession()
+            paddedBitmapA?.let { bmp ->
+                if (!bmp.isRecycled) {
+                    bmp.recycle()
+                }
+            }
+            upscaledBitmap?.let { bmp ->
+                if (!bmp.isRecycled) {
+                    bmp.recycle()
+                }
+            }
+        }
+
+        val passAMerged = mergeNearbyBubbleBlocks(passARaw, passALang)
+        val passAAvgConf = if (passAMerged.isEmpty()) {
+            0f
+        } else {
+            passAMerged.sumOf { it.confidence.toDouble() }.toFloat() / passAMerged.size.toFloat()
+        }
+
+        var chosenBubbles = passAMerged
+        var chosenLang = passALang
+
+        // Pass B: Automatic Dark-Invert / Lanczos-3 fallback when Pass A is empty or low-confidence
+        if (passAMerged.isEmpty() || passAAvgConf < FOCUSED_PASS_B_CONFIDENCE_THRESHOLD) {
+            currentCoroutineContext().ensureActive()
+            val meanLuma = ImageAnalysis.computeBitmapMeanLuma(cropBitmap)
+            val maxAllowedScaleB = (FOCUSED_PASS_B_MAX_DIM_PX.toFloat() / maxSrcDim.toFloat())
+                .coerceAtLeast(1.0f)
+            val passBScale = min(FOCUSED_PASS_B_SCALE, maxAllowedScaleB).coerceAtLeast(1.0f)
+
+            val paddedNv21 = try {
+                if (meanLuma < FOCUSED_DARK_LUMA_THRESHOLD) {
+                    ImageAnalysis.buildInvertedLanczosNv21(
+                        bitmap = cropBitmap,
+                        scale = passBScale,
+                        padPx = FOCUSED_QUIET_PAD_PX,
+                        sharpenAmountPercent = SUB_CELL_SHARPEN_AMOUNT_PERCENT
+                    )
+                } else {
+                    ImageAnalysis.buildLanczos3Nv21WithWhitePadding(
+                        bitmap = cropBitmap,
+                        scale = passBScale,
+                        padPx = FOCUSED_QUIET_PAD_PX,
+                        sharpenAmountPercent = SUB_CELL_SHARPEN_AMOUNT_PERCENT,
+                        applyAutocontrast = true
+                    )
+                }
+            } catch (_: OutOfMemoryError) {
+                null
+            } catch (_: Throwable) {
+                null
+            }
+
+            if (paddedNv21 != null &&
+                paddedNv21.nv21.isNotEmpty() &&
+                paddedNv21.width >= 2 &&
+                paddedNv21.height >= 2
+            ) {
+                val nv21Image = try {
+                    InputImage.fromByteBuffer(
+                        ByteBuffer.wrap(paddedNv21.nv21),
+                        paddedNv21.width,
+                        paddedNv21.height,
+                        0,
+                        InputImage.IMAGE_FORMAT_NV21
+                    )
+                } catch (_: Throwable) {
+                    null
+                }
+
+                if (nv21Image != null) {
+                    acquireOcrSession()
+                    val (passBRaw, passBLang) = try {
+                        runLanguageDetectionForInput(
+                            sourceLanguageMode = sourceLanguageMode,
+                            fallbackBitmap = cropBitmap,
+                            grayscaleImage = nv21Image,
+                            candidateRegions = null,
+                            filterSfx = filterSfx,
+                            sourceWidth = srcW,
+                            sourceHeight = srcH,
+                            grayscaleScaleX = paddedNv21.scaleX,
+                            grayscaleScaleY = paddedNv21.scaleY,
+                            grayscalePadLeft = paddedNv21.padLeft,
+                            grayscalePadTop = paddedNv21.padTop,
+                            fallbackScaleX = 1f,
+                            fallbackScaleY = 1f,
+                            fallbackPadLeft = 0,
+                            fallbackPadTop = 0,
+                            preferredAutoScript = preferredAutoScript
+                        )
+                    } finally {
+                        releaseOcrSession()
+                    }
+
+                    val passBMerged = mergeNearbyBubbleBlocks(passBRaw, passBLang)
+                    if (passBMerged.isNotEmpty()) {
+                        if (passAMerged.isEmpty()) {
+                            chosenBubbles = passBMerged
+                            chosenLang = passBLang
+                        } else {
+                            val passBAvgConf = passBMerged.sumOf { it.confidence.toDouble() }.toFloat() /
+                                passBMerged.size.toFloat()
+                            val passAChars = passAMerged.sumOf { it.text.trim().length }
+                            val passBChars = passBMerged.sumOf { it.text.trim().length }
+                            val passBIsBetter = passBAvgConf > passAAvgConf + CONFIDENCE_IMPROVEMENT_MARGIN ||
+                                (passBAvgConf >= passAAvgConf - 0.05f && passBChars > passAChars)
+                            if (passBIsBetter) {
+                                chosenBubbles = passBMerged
+                                chosenLang = passBLang
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if (chosenBubbles.isEmpty()) return emptyList()
+
+        return buildTextBubbles(
+            rawBubbles = chosenBubbles,
+            sourceBitmap = cropBitmap,
+            offsetX = offsetX,
+            offsetY = offsetY,
+            comicMode = comicMode,
+            detectedLangCode = chosenLang
         )
     }
 
@@ -630,9 +987,15 @@ class ComicOcrEngine {
         sourceBitmap: Bitmap,
         bubbles: List<RawBubble>,
         detectedLangCode: String,
-        filterSfx: Boolean
+        filterSfx: Boolean,
+        maxRetries: Int = MAX_CONFIDENCE_RETRY_BUBBLES,
+        weakConfidenceThreshold: Float = WEAK_CONFIDENCE_THRESHOLD,
+        weakLineHeightThresholdPx: Float = WEAK_LINE_HEIGHT_THRESHOLD_PX,
+        maxOutputDimPx: Int = WEAK_RETRY_MAX_OUTPUT_DIM_PX
     ): List<RawBubble> {
-        if (bubbles.isEmpty() || sourceBitmap.width < 2 || sourceBitmap.height < 2) return bubbles
+        if (bubbles.isEmpty() || maxRetries <= 0 || sourceBitmap.width < 2 || sourceBitmap.height < 2) {
+            return bubbles
+        }
 
         val candidateIndices = ArrayList<Int>(bubbles.size)
         for (i in bubbles.indices) {
@@ -641,20 +1004,20 @@ class ComicOcrEngine {
             val h = raw.bounds.height()
             if (w in 2 until WEAK_RETRY_MAX_WIDTH_PX &&
                 h in 2 until WEAK_RETRY_MAX_HEIGHT_PX &&
-                (raw.confidence < WEAK_CONFIDENCE_THRESHOLD ||
-                    raw.minLineHeightPx < WEAK_LINE_HEIGHT_THRESHOLD_PX)
+                (raw.confidence < weakConfidenceThreshold ||
+                    raw.minLineHeightPx < weakLineHeightThresholdPx)
             ) {
                 candidateIndices.add(i)
             }
         }
         if (candidateIndices.isEmpty()) return bubbles
 
-        // Prioritize the weakest confidence and tiniest character height bubbles first (max 4)
+        // Prioritize the weakest confidence and tiniest character height bubbles first
         candidateIndices.sortBy { idx ->
             val raw = bubbles[idx]
             min(raw.confidence, raw.minLineHeightPx / WEAK_RETRY_TARGET_CHAR_HEIGHT_PX)
         }
-        val retryLimit = min(candidateIndices.size, MAX_CONFIDENCE_RETRY_BUBBLES)
+        val retryLimit = min(candidateIndices.size, maxRetries)
 
         val result = bubbles.toMutableList()
         acquireOcrSession()
@@ -689,8 +1052,8 @@ class ComicOcrEngine {
                 }
 
                 try {
-                    val effectiveCharHeightPx = if (raw.confidence < WEAK_CONFIDENCE_THRESHOLD) {
-                        min(raw.minLineHeightPx, WEAK_LINE_HEIGHT_THRESHOLD_PX - 1f)
+                    val effectiveCharHeightPx = if (raw.confidence < weakConfidenceThreshold) {
+                        min(raw.minLineHeightPx, weakLineHeightThresholdPx - 1f)
                     } else {
                         raw.minLineHeightPx
                     }
@@ -699,7 +1062,7 @@ class ComicOcrEngine {
                         srcW = crop.width,
                         srcH = crop.height,
                         targetCharHeightPx = WEAK_RETRY_TARGET_CHAR_HEIGHT_PX,
-                        maxOutputDim = WEAK_RETRY_MAX_OUTPUT_DIM_PX
+                        maxOutputDim = maxOutputDimPx
                     )
                     if (targetScale < WEAK_RETRY_MIN_SCALE) continue
 
@@ -854,6 +1217,8 @@ class ComicOcrEngine {
         grayscalePadTop: Int,
         fallbackScaleX: Float,
         fallbackScaleY: Float,
+        fallbackPadLeft: Int = 0,
+        fallbackPadTop: Int = 0,
         preferredAutoScript: String?
     ): Pair<List<RawBubble>, String> {
         suspend fun runSingleLang(recognizer: TextRecognizer, langCode: String): List<RawBubble> {
@@ -871,8 +1236,8 @@ class ComicOcrEngine {
                 sourceHeight = sourceHeight,
                 scaleX = if (usedGrayscale) grayscaleScaleX else fallbackScaleX,
                 scaleY = if (usedGrayscale) grayscaleScaleY else fallbackScaleY,
-                padLeft = if (usedGrayscale) grayscalePadLeft else 0,
-                padTop = if (usedGrayscale) grayscalePadTop else 0
+                padLeft = if (usedGrayscale) grayscalePadLeft else fallbackPadLeft,
+                padTop = if (usedGrayscale) grayscalePadTop else fallbackPadTop
             )
         }
 
@@ -894,6 +1259,8 @@ class ComicOcrEngine {
                 grayscalePadTop = grayscalePadTop,
                 fallbackScaleX = fallbackScaleX,
                 fallbackScaleY = fallbackScaleY,
+                fallbackPadLeft = fallbackPadLeft,
+                fallbackPadTop = fallbackPadTop,
                 preferredAutoScript = preferredAutoScript
             )
         }
@@ -912,6 +1279,8 @@ class ComicOcrEngine {
         grayscalePadTop: Int,
         fallbackScaleX: Float,
         fallbackScaleY: Float,
+        fallbackPadLeft: Int = 0,
+        fallbackPadTop: Int = 0,
         preferredAutoScript: String?
     ): Pair<List<RawBubble>, String> {
         suspend fun recognize(recognizer: TextRecognizer, langCode: String): List<RawBubble> {
@@ -929,8 +1298,8 @@ class ComicOcrEngine {
                 sourceHeight = sourceHeight,
                 scaleX = if (usedGrayscale) grayscaleScaleX else fallbackScaleX,
                 scaleY = if (usedGrayscale) grayscaleScaleY else fallbackScaleY,
-                padLeft = if (usedGrayscale) grayscalePadLeft else 0,
-                padTop = if (usedGrayscale) grayscalePadTop else 0
+                padLeft = if (usedGrayscale) grayscalePadLeft else fallbackPadLeft,
+                padTop = if (usedGrayscale) grayscalePadTop else fallbackPadTop
             )
         }
 
@@ -1272,7 +1641,11 @@ class ComicOcrEngine {
                 val iterator = remaining.iterator()
                 while (iterator.hasNext()) {
                     val other = iterator.next()
-                    val verticalStackMatch = shouldMergeVerticallyStacked(current.bounds, other.bounds)
+                    val verticalStackMatch = shouldMergeVerticallyStacked(
+                        current.bounds,
+                        other.bounds,
+                        langCode
+                    )
                     val jaColumnMatch = !verticalStackMatch &&
                         langCode == "ja" &&
                         current.isVerticalJa &&
@@ -1346,14 +1719,18 @@ class ComicOcrEngine {
         return merged
     }
 
-    private fun shouldMergeVerticallyStacked(a: Rect, b: Rect): Boolean {
-        val horizontalOverlap = min(a.right, b.right) - max(a.left, b.left)
-        val minWidth = min(a.width(), b.width()).coerceAtLeast(1)
-        val alignedHorizontally = horizontalOverlap > minWidth * 0.45f
-
-        val verticalGap = max(0, max(b.top - a.bottom, a.top - b.bottom))
-        val avgLineHeight = min(a.height(), b.height()).coerceAtLeast(18)
-        return alignedHorizontally && verticalGap < (avgLineHeight * 0.55f).toInt()
+    private fun shouldMergeVerticallyStacked(a: Rect, b: Rect, langCode: String): Boolean {
+        return shouldMergeStackedRects(
+            aLeft = a.left,
+            aTop = a.top,
+            aRight = a.right,
+            aBottom = a.bottom,
+            bLeft = b.left,
+            bTop = b.top,
+            bRight = b.right,
+            bBottom = b.bottom,
+            langCode = langCode
+        )
     }
 
     private fun shouldMergeVerticalJapaneseColumns(
@@ -1414,6 +1791,22 @@ class ComicOcrEngine {
         private const val WHITE_BUBBLE_SMALL_SCALE = 3.0f
         private const val WHITE_BUBBLE_DEFAULT_SCALE = 2.5f
         private const val MAX_SUB_CELL_LANCZOS_DIM_PX = 1280
+        private const val FAST_SECTOR_UPSCALE_TRIGGER_DIM_PX = 760
+        private const val FAST_SECTOR_UPSCALE_FACTOR = 1.5f
+        private const val FAST_SECTOR_MAX_DIM_PX = 1152
+        private const val FAST_SECTOR_MAX_CONFIDENCE_RETRIES = 2
+        private const val FAST_SECTOR_WEAK_CONFIDENCE_THRESHOLD = 0.68f
+        private const val FAST_SECTOR_WEAK_LINE_HEIGHT_PX = 12f
+        private const val FAST_SECTOR_RETRY_MAX_OUTPUT_DIM_PX = 960
+        private const val FAST_SECTOR_QUIET_PAD_PX = 20
+        private const val FOCUSED_QUIET_PAD_PX = 24
+        private const val FOCUSED_PASS_A_SCALE = 2.0f
+        private const val FOCUSED_PASS_A_MAX_DIM_PX = 1100
+        private const val FOCUSED_PASS_B_SCALE = 2.5f
+        private const val FOCUSED_PASS_B_MAX_DIM_PX = 1600
+        private const val FOCUSED_PASS_B_CONFIDENCE_THRESHOLD = 0.70f
+        private const val FOCUSED_DARK_LUMA_THRESHOLD = 120
+        internal const val BUBBLE_DEDUP_OVERLAP_THRESHOLD = 0.28f
         private val CJK_INTER_SPACE_REGEX = Regex("(?<=[^\\p{ASCII}])\\s+(?=[^\\p{ASCII}])")
         private val WHITESPACE_REGEX = Regex("\\s+")
         private const val LATIN_VOWELS_LOWER = "aeiouyáéíóúüàèìòùâêîôûãõ"
@@ -1422,6 +1815,141 @@ class ComicOcrEngine {
             "NO", "OK", "HI", "GO", "OH", "AH", "EH", "YO", "YA",
             "SI", "SÍ", "ME", "WE", "HE", "MY", "SO", "UP", "HA"
         )
+
+        /**
+         * Pure JVM-testable stacked-line merge predicate for speech bubbles.
+         * For non-vertical Latin, Korean, English, and Spanish bubbles, merges lines sharing
+         * horizontal overlap (> 26% of minWidth) or centered alignment (centerX delta < 35% of
+         * maxWidth) within verticalGap < 95% of avgLineHeight so single speech bubbles do not split
+         * into two stacked masks. Keeps vertical Japanese manga columns strict so column merging
+         * handles right-to-left columns cleanly.
+         */
+        internal fun shouldMergeStackedRects(
+            aLeft: Int,
+            aTop: Int,
+            aRight: Int,
+            aBottom: Int,
+            bLeft: Int,
+            bTop: Int,
+            bRight: Int,
+            bBottom: Int,
+            langCode: String
+        ): Boolean {
+            val aW = (aRight - aLeft).coerceAtLeast(1)
+            val aH = (aBottom - aTop).coerceAtLeast(1)
+            val bW = (bRight - bLeft).coerceAtLeast(1)
+            val bH = (bBottom - bTop).coerceAtLeast(1)
+            val horizontalOverlap = min(aRight, bRight) - max(aLeft, bLeft)
+            val minWidth = min(aW, bW).coerceAtLeast(1)
+            val maxWidth = max(aW, bW).coerceAtLeast(1)
+            val isVerticalJa = langCode == "ja" && aH > aW && bH > bW
+            val aCenterX = (aLeft + aRight) / 2
+            val bCenterX = (bLeft + bRight) / 2
+            val alignedHorizontally = if (isVerticalJa) {
+                horizontalOverlap > minWidth * 0.45f
+            } else {
+                horizontalOverlap > minWidth * 0.26f ||
+                    abs(aCenterX - bCenterX) < maxWidth * 0.35f
+            }
+            val verticalGap = max(0, max(bTop - aBottom, aTop - bBottom))
+            val avgLineHeight = min(aH, bH).coerceAtLeast(18)
+            val maxGapFactor = if (isVerticalJa) 0.55f else 0.95f
+            return alignedHorizontally && verticalGap < (avgLineHeight * maxGapFactor).toInt()
+        }
+
+        /**
+         * Pure JVM-testable overlap check used by mergeAndDeduplicateBubbles (threshold 0.28f)
+         * so overlapping detections across comic sectors merge into a single bubble instead of
+         * stacking two masks on top of each other.
+         */
+        internal fun shouldDeduplicateBubbleBoxes(
+            aLeft: Int,
+            aTop: Int,
+            aRight: Int,
+            aBottom: Int,
+            bLeft: Int,
+            bTop: Int,
+            bRight: Int,
+            bBottom: Int
+        ): Boolean {
+            return ImageAnalysis.boxOverlapRatio(
+                aLeft, aTop, aRight, aBottom,
+                bLeft, bTop, bRight, bBottom
+            ) >= BUBBLE_DEDUP_OVERLAP_THRESHOLD
+        }
+
+        /**
+         * Pure JVM-testable coordinate-only mirror of mergeAndDeduplicateBubbles (zero Android Rect
+         * stubs), deduplicating pairs with overlap ratio >= 0.28f by keeping the longer text.
+         */
+        internal fun mergeAndDeduplicateBubbleCoords(
+            existing: List<Pair<IntArray, String>>,
+            incoming: List<Pair<IntArray, String>>
+        ): List<Pair<IntArray, String>> {
+            if (existing.isEmpty() && incoming.isEmpty()) return emptyList()
+            val merged = mutableListOf<Pair<IntArray, String>>()
+
+            fun insertOrDeduplicate(candidate: Pair<IntArray, String>) {
+                val cBox = candidate.first
+                val overlappingIndices = mutableListOf<Int>()
+                for (i in merged.indices) {
+                    val pBox = merged[i].first
+                    if (shouldDeduplicateBubbleBoxes(
+                            pBox[0], pBox[1], pBox[2], pBox[3],
+                            cBox[0], cBox[1], cBox[2], cBox[3]
+                        )
+                    ) {
+                        overlappingIndices.add(i)
+                    }
+                }
+                if (overlappingIndices.isEmpty()) {
+                    merged.add(candidate)
+                    return
+                }
+                val candidateLen = candidate.second.trim().length
+                val bestExistingLen = overlappingIndices.maxOf { merged[it].second.trim().length }
+                if (candidateLen > bestExistingLen) {
+                    val firstIdx = overlappingIndices.first()
+                    merged[firstIdx] = candidate
+                    for (k in overlappingIndices.size - 1 downTo 1) {
+                        merged.removeAt(overlappingIndices[k])
+                    }
+                }
+            }
+
+            for (item in existing) insertOrDeduplicate(item)
+            for (item in incoming) insertOrDeduplicate(item)
+            return merged
+        }
+
+        /**
+         * Pure JVM-testable gentle upscale calculator for detectBubblesInSectorFast:
+         * upscales genuinely small sectors (max dim < 760px) by 1.5x (capped at 1152px max dim,
+         * even output dimensions) and leaves larger sectors at native 1.0x resolution.
+         */
+        internal fun computeFastSectorZoomDimensions(width: Int, height: Int): IntArray {
+            if (width < 2 || height < 2) {
+                return intArrayOf(width.coerceAtLeast(1), height.coerceAtLeast(1))
+            }
+            val maxDim = max(width, height)
+            if (maxDim >= FAST_SECTOR_UPSCALE_TRIGGER_DIM_PX) {
+                return intArrayOf(width, height)
+            }
+            val maxAllowedScale = FAST_SECTOR_MAX_DIM_PX.toFloat() / maxDim.toFloat()
+            val effectiveScale = min(FAST_SECTOR_UPSCALE_FACTOR, maxAllowedScale)
+            if (effectiveScale <= 1.01f) {
+                return intArrayOf(width, height)
+            }
+            val scaledW = ((width * effectiveScale).roundToInt() and 1.inv())
+                .coerceIn(2, FAST_SECTOR_MAX_DIM_PX)
+            val scaledH = ((height * effectiveScale).roundToInt() and 1.inv())
+                .coerceIn(2, FAST_SECTOR_MAX_DIM_PX)
+            return if (scaledW > width && scaledH > height) {
+                intArrayOf(scaledW, scaledH)
+            } else {
+                intArrayOf(width, height)
+            }
+        }
 
         /**
          * Pure JVM-testable Tecnologia 3 acceptance rule deciding whether a Lanczos-3 retry text
@@ -1571,9 +2099,9 @@ class ComicOcrEngine {
         }
 
         /**
-         * Merges incoming tile bubbles into existing bubbles, deduplicating overlapping detections
-         * across tile seams by keeping whichever has the longer/more complete originalText,
-         * while assigning and preserving stable deterministic positive IDs.
+         * Merges incoming tile or sector bubbles into existing bubbles, deduplicating overlapping
+         * detections (boxOverlapRatio >= 0.28f) by keeping whichever has the longer/more complete
+         * originalText, while assigning and preserving stable deterministic positive IDs.
          */
         fun mergeAndDeduplicateBubbles(
             existing: List<TextBubble>,
@@ -1587,7 +2115,7 @@ class ComicOcrEngine {
                 val overlappingIndices = mutableListOf<Int>()
                 for (i in merged.indices) {
                     val prev = merged[i]
-                    if (ImageAnalysis.shouldDeduplicateBoxes(
+                    if (shouldDeduplicateBubbleBoxes(
                             prev.bounds.left,
                             prev.bounds.top,
                             prev.bounds.right,

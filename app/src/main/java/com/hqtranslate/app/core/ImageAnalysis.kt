@@ -1,6 +1,7 @@
 package com.hqtranslate.app.core
 
 import android.graphics.Bitmap
+import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Rect
 import kotlin.math.PI
@@ -1578,6 +1579,667 @@ object ImageAnalysis {
             padLeft = safePad,
             padTop = safePad
         )
+    }
+
+    /**
+     * Wraps src inside a neutral quiet-zone border of padPx pixels on all four sides so ML Kit
+     * OCR never drops glyphs touching the left, right, top, or bottom edge of a comic sector or
+     * focused crop. Samples border pixels of src to pick a matching fill color (pure white for
+     * bright borders, dark charcoal for dark borders).
+     */
+    fun padBitmapWithNeutralBorder(src: Bitmap, padPx: Int = 20): Bitmap {
+        val srcW = src.width
+        val srcH = src.height
+        val safePad = padPx.coerceAtLeast(0)
+        if (srcW <= 0 || srcH <= 0 || safePad == 0) return src
+
+        val steps = 8
+        var lumaSum = 0L
+        var sampleCount = 0
+        val maxX = srcW - 1
+        val maxY = srcH - 1
+        for (i in 0 until steps) {
+            val sx = if (steps <= 1) 0 else ((i * maxX) / (steps - 1)).coerceIn(0, maxX)
+            val sy = if (steps <= 1) 0 else ((i * maxY) / (steps - 1)).coerceIn(0, maxY)
+            lumaSum += luminance(src.getPixel(sx, 0))
+            lumaSum += luminance(src.getPixel(sx, maxY))
+            lumaSum += luminance(src.getPixel(0, sy))
+            lumaSum += luminance(src.getPixel(maxX, sy))
+            sampleCount += 4
+        }
+        val borderMeanLuma = if (sampleCount > 0) (lumaSum / sampleCount).toInt() else 255
+        val fillColor = if (borderMeanLuma >= 128) Color.WHITE else Color.rgb(22, 22, 26)
+
+        val padded = Bitmap.createBitmap(
+            srcW + safePad * 2,
+            srcH + safePad * 2,
+            Bitmap.Config.ARGB_8888
+        )
+        val canvas = Canvas(padded)
+        canvas.drawColor(fillColor)
+        canvas.drawBitmap(src, safePad.toFloat(), safePad.toFloat(), null)
+        return padded
+    }
+
+    /**
+     * Pure JVM-testable in-place luma inversion replacing every byte v with (255 - (v and 0xFF)).
+     * Turns white, yellow, or bright colored text on dark manhwa panels into crisp dark ink on white.
+     */
+    internal fun invertLumaInPlace(luma: ByteArray) {
+        for (i in luma.indices) {
+            luma[i] = (255 - (luma[i].toInt() and 0xFF)).toByte()
+        }
+    }
+
+    /**
+     * Pure JVM-testable mean luminance (0..255) over a 1-byte grayscale luma buffer.
+     */
+    internal fun computeMeanLuma(luma: ByteArray): Int {
+        if (luma.isEmpty()) return 0
+        var sum = 0L
+        for (v in luma) {
+            sum += (v.toInt() and 0xFF)
+        }
+        return (sum / luma.size).toInt().coerceIn(0, 255)
+    }
+
+    /**
+     * Computes fast sampled mean luminance (0..255) of a Bitmap over a 16x16 grid using bulk row reads
+     * so focused OCR can detect dark manhwa panels (meanLuma < 120) with minimal overhead.
+     */
+    fun computeBitmapMeanLuma(bitmap: Bitmap): Int {
+        val width = bitmap.width
+        val height = bitmap.height
+        if (width <= 0 || height <= 0) return 128
+
+        val grid = 16
+        val rowPixels = IntArray(width)
+        val samples = ByteArray(grid * grid)
+        var outIdx = 0
+        for (gy in 0 until grid) {
+            val sy = (((gy * 2 + 1) * height) / (grid * 2)).coerceIn(0, height - 1)
+            bitmap.getPixels(rowPixels, 0, width, 0, sy, width, 1)
+            for (gx in 0 until grid) {
+                val sx = (((gx * 2 + 1) * width) / (grid * 2)).coerceIn(0, width - 1)
+                samples[outIdx++] = luminance(rowPixels[sx]).toByte()
+            }
+        }
+        return computeMeanLuma(samples)
+    }
+
+    /**
+     * Builds an inverted Lanczos-3 upscaled NV21 buffer with autocontrast, sharpening, and white
+     * quiet-zone padding for white, yellow, or colored text over dark manhwa/manga panels.
+     * Combines luma and max RGB channel brightness before inversion so saturated red/blue/yellow
+     * glyphs on dark backgrounds become high-contrast black ink on white paper.
+     */
+    fun buildInvertedLanczosNv21(
+        bitmap: Bitmap,
+        scale: Float,
+        padPx: Int = 24,
+        sharpenAmountPercent: Int = 75
+    ): PaddedNv21Buffer {
+        val srcW = bitmap.width
+        val srcH = bitmap.height
+        if (srcW <= 0 || srcH <= 0) {
+            return PaddedNv21Buffer(
+                nv21 = ByteArray(0),
+                width = 0,
+                height = 0,
+                scaleX = 1f,
+                scaleY = 1f,
+                padLeft = 0,
+                padTop = 0
+            )
+        }
+
+        val srcLuma = ByteArray(srcW * srcH)
+        val chunkRows = min(64, srcH)
+        val chunkPixels = IntArray(srcW * chunkRows)
+        var y = 0
+        while (y < srcH) {
+            val rowsToRead = min(chunkRows, srcH - y)
+            bitmap.getPixels(chunkPixels, 0, srcW, 0, y, srcW, rowsToRead)
+            val count = srcW * rowsToRead
+            val dstOffset = y * srcW
+            for (i in 0 until count) {
+                val px = chunkPixels[i]
+                val r = (px shr 16) and 0xFF
+                val g = (px shr 8) and 0xFF
+                val b = px and 0xFF
+                val baseLuma = (r * 77 + g * 150 + b * 29) shr 8
+                val maxC = max(r, max(g, b))
+                val boosted = max(baseLuma, (maxC * 2 + baseLuma) / 3)
+                srcLuma[dstOffset + i] = boosted.coerceIn(0, 255).toByte()
+            }
+            y += rowsToRead
+        }
+
+        invertLumaInPlace(srcLuma)
+
+        val safeScale = scale.coerceAtLeast(1.0f)
+        val rawDstW = (srcW * safeScale).roundToInt().coerceAtLeast(srcW)
+        val rawDstH = (srcH * safeScale).roundToInt().coerceAtLeast(srcH)
+        val dstW = ((rawDstW + 1) and 1.inv()).coerceAtLeast(2)
+        val dstH = ((rawDstH + 1) and 1.inv()).coerceAtLeast(2)
+        val scaleX = dstW.toFloat() / srcW.toFloat()
+        val scaleY = dstH.toFloat() / srcH.toFloat()
+
+        val upscaled = if (dstW == srcW && dstH == srcH) {
+            srcLuma
+        } else {
+            upscaleGrayscaleLanczos3(srcLuma, srcW, srcH, dstW, dstH)
+        }
+
+        applyCropAutocontrast(upscaled)
+
+        if (sharpenAmountPercent > 0) {
+            sharpenNv21YPlane(upscaled, dstW, dstH, sharpenAmountPercent)
+        }
+
+        val safePad = padPx.coerceAtLeast(0)
+        val (paddedLuma, paddedW, paddedH) = padLumaWithWhiteBorder(upscaled, dstW, dstH, safePad)
+        val ySize = paddedW * paddedH
+        val uvSize = ((paddedW + 1) / 2) * 2 * ((paddedH + 1) / 2)
+        val nv21 = ByteArray(ySize + uvSize)
+        System.arraycopy(paddedLuma, 0, nv21, 0, ySize)
+        nv21.fill(128.toByte(), ySize, nv21.size)
+
+        return PaddedNv21Buffer(
+            nv21 = nv21,
+            width = paddedW,
+            height = paddedH,
+            scaleX = scaleX,
+            scaleY = scaleY,
+            padLeft = safePad,
+            padTop = safePad
+        )
+    }
+
+    private fun isUniformGutterRow(
+        luma: ByteArray,
+        width: Int,
+        y: Int,
+        xStart: Int,
+        xEnd: Int
+    ): Boolean {
+        val count = xEnd - xStart
+        if (count <= 0) return false
+        var brightCount = 0
+        var darkCount = 0
+        var sum = 0L
+        var sumSq = 0L
+        val rowOffset = y * width
+        for (x in xStart until xEnd) {
+            val v = luma[rowOffset + x].toInt() and 0xFF
+            if (v >= 205) brightCount++
+            if (v <= 45) darkCount++
+            sum += v
+            sumSq += (v * v).toLong()
+        }
+        val majorityBright = brightCount * 100 >= count * 85
+        val majorityDark = darkCount * 100 >= count * 85
+        if (!majorityBright && !majorityDark) return false
+
+        val mean = sum.toDouble() / count.toDouble()
+        val variance = (sumSq.toDouble() / count.toDouble()) - (mean * mean)
+        val spread = if (variance > 0.0) sqrt(variance).toFloat() else 0f
+        return spread <= 22f
+    }
+
+    private fun isUniformGutterCol(
+        luma: ByteArray,
+        width: Int,
+        x: Int,
+        yStart: Int,
+        yEnd: Int
+    ): Boolean {
+        val count = yEnd - yStart
+        if (count <= 0) return false
+        var brightCount = 0
+        var darkCount = 0
+        var sum = 0L
+        var sumSq = 0L
+        for (y in yStart until yEnd) {
+            val v = luma[y * width + x].toInt() and 0xFF
+            if (v >= 205) brightCount++
+            if (v <= 45) darkCount++
+            sum += v
+            sumSq += (v * v).toLong()
+        }
+        val majorityBright = brightCount * 100 >= count * 85
+        val majorityDark = darkCount * 100 >= count * 85
+        if (!majorityBright && !majorityDark) return false
+
+        val mean = sum.toDouble() / count.toDouble()
+        val variance = (sumSq.toDouble() / count.toDouble()) - (mean * mean)
+        val spread = if (variance > 0.0) sqrt(variance).toFloat() else 0f
+        return spread <= 22f
+    }
+
+    private fun subdivideVerticalPanel(
+        left: Int,
+        top: Int,
+        right: Int,
+        bottom: Int,
+        subCount: Int,
+        overlapFrac: Float = 0.10f
+    ): List<IntArray> {
+        val safeCount = subCount.coerceAtLeast(1)
+        val panelH = (bottom - top).coerceAtLeast(1)
+        if (safeCount == 1 || panelH < 4) {
+            return listOf(intArrayOf(left, top, right, bottom))
+        }
+        val baseH = panelH.toFloat() / safeCount.toFloat()
+        val padY = ceil(baseH * overlapFrac * 0.5f).toInt().coerceAtLeast(1)
+        val out = ArrayList<IntArray>(safeCount)
+        for (s in 0 until safeCount) {
+            val rawTop = if (s == 0) top else top + (s * baseH).toInt() - padY
+            val rawBottom = if (s == safeCount - 1) bottom else top + ((s + 1) * baseH).toInt() + padY
+            val clampedTop = rawTop.coerceIn(top, bottom - 1)
+            val clampedBottom = rawBottom.coerceIn(clampedTop + 1, bottom)
+            out.add(intArrayOf(left, clampedTop, right, clampedBottom))
+        }
+        return out
+    }
+
+    /**
+     * Fast gutter-projection comic panel and sector detector operating directly on a compact
+     * 1-byte grayscale luma grid (pure JVM-testable, zero Bitmap/Rect allocations).
+     * 1) Detects bright (luma >= 205) or dark (luma <= 45) uniform horizontal gutter runs
+     *    (>= 85% coverage, spread <= 22, >= 2px thick, skipping outer 4% margins) to split into bands.
+     * 2) Detects vertical gutter runs inside each band to split into individual comic panels.
+     * 3) Subdivides borderless pages or tall/huge panels cleanly into 2-3 overlapping vertical
+     *    sub-sectors (10% overlap) so borderless Webtoons and splash pages scan fast.
+     * 4) Filters tiny empty slivers, clamps total sectors to maxSectors by merging smallest
+     *    adjacent pairs, and sorts into natural comic reading order (MANGA_RTL right-to-left
+     *    per band, WESTERN_LTR left-to-right per band).
+     */
+    internal fun detectPanelsOrSectorsFromLuma(
+        luma: ByteArray,
+        width: Int,
+        height: Int,
+        mode: DetectedComicMode,
+        maxSectors: Int = 6
+    ): List<IntArray> {
+        if (width <= 0 || height <= 0) return emptyList()
+        val totalPixels = width * height
+        if (totalPixels <= 0 || luma.size < totalPixels) return emptyList()
+        val safeMaxSectors = maxSectors.coerceAtLeast(1)
+        if (width < 16 || height < 16) {
+            return listOf(intArrayOf(0, 0, width, height))
+        }
+
+        val minPanelW = (width * 0.14f).toInt().coerceAtLeast(1)
+        val minPanelH = (height * 0.08f).toInt().coerceAtLeast(1)
+
+        val marginY = (height * 0.04f).toInt().coerceIn(0, height / 4)
+        val marginX = (width * 0.04f).toInt().coerceIn(0, width / 4)
+        val rowSampleStartX = if (width >= 25) marginX else 0
+        val rowSampleEndX = if (width >= 25) width - marginX else width
+
+        // Step 1: Detect uniform horizontal gutter runs (>= 2px thick) skipping outer 4% margins
+        val hGutterStarts = ArrayList<Int>()
+        val hGutterEnds = ArrayList<Int>()
+        var runStart = -1
+        for (y in marginY until (height - marginY)) {
+            if (isUniformGutterRow(luma, width, y, rowSampleStartX, rowSampleEndX)) {
+                if (runStart < 0) runStart = y
+            } else if (runStart >= 0) {
+                if (y - runStart >= 2) {
+                    hGutterStarts.add(runStart)
+                    hGutterEnds.add(y)
+                }
+                runStart = -1
+            }
+        }
+        if (runStart >= 0 && (height - marginY) - runStart >= 2) {
+            hGutterStarts.add(runStart)
+            hGutterEnds.add(height - marginY)
+        }
+
+        val bandTops = ArrayList<Int>()
+        val bandBottoms = ArrayList<Int>()
+        var currTop = 0
+        for (i in hGutterStarts.indices) {
+            val gStart = hGutterStarts[i]
+            val gEnd = hGutterEnds[i]
+            if (gStart - currTop >= minPanelH) {
+                bandTops.add(currTop)
+                bandBottoms.add(gStart)
+            } else if (bandBottoms.isNotEmpty() && gStart > currTop) {
+                // Absorb narrow interior sliver into the preceding band so zero text is dropped
+                bandBottoms[bandBottoms.lastIndex] = gStart
+            }
+            currTop = gEnd
+        }
+        if (height - currTop >= minPanelH) {
+            bandTops.add(currTop)
+            bandBottoms.add(height)
+        } else if (bandBottoms.isNotEmpty()) {
+            // Absorb narrow bottom sliver or margin so bottom edge always reaches height
+            bandBottoms[bandBottoms.lastIndex] = height
+        }
+        if (bandTops.isEmpty()) {
+            bandTops.add(0)
+            bandBottoms.add(height)
+        } else {
+            // Always cover outer top and bottom edges (0..height)
+            bandTops[0] = 0
+            bandBottoms[bandBottoms.lastIndex] = height
+        }
+
+        // Step 2: Detect uniform vertical gutter runs (>= 2px wide) inside each horizontal band
+        val rawPanels = ArrayList<IntArray>()
+        for (b in bandTops.indices) {
+            val bTop = bandTops[b]
+            val bBottom = bandBottoms[b]
+            val bandH = bBottom - bTop
+            val colSampleStartY = if (bandH >= 25) bTop + (bandH * 0.04f).toInt() else bTop
+            val colSampleEndY = if (bandH >= 25) bBottom - (bandH * 0.04f).toInt() else bBottom
+
+            val vGutterStarts = ArrayList<Int>()
+            val vGutterEnds = ArrayList<Int>()
+            var colRunStart = -1
+            for (x in marginX until (width - marginX)) {
+                if (isUniformGutterCol(luma, width, x, colSampleStartY, colSampleEndY)) {
+                    if (colRunStart < 0) colRunStart = x
+                } else if (colRunStart >= 0) {
+                    if (x - colRunStart >= 2) {
+                        vGutterStarts.add(colRunStart)
+                        vGutterEnds.add(x)
+                    }
+                    colRunStart = -1
+                }
+            }
+            if (colRunStart >= 0 && (width - marginX) - colRunStart >= 2) {
+                vGutterStarts.add(colRunStart)
+                vGutterEnds.add(width - marginX)
+            }
+
+            val bandPanels = ArrayList<IntArray>()
+            var currLeft = 0
+            for (i in vGutterStarts.indices) {
+                val gStart = vGutterStarts[i]
+                val gEnd = vGutterEnds[i]
+                if (gStart - currLeft >= minPanelW && bandH >= minPanelH) {
+                    bandPanels.add(intArrayOf(currLeft, bTop, gStart, bBottom))
+                } else if (bandPanels.isNotEmpty() && gStart > currLeft) {
+                    // Absorb narrow interior vertical sliver into preceding panel
+                    bandPanels[bandPanels.lastIndex][2] = gStart
+                }
+                currLeft = gEnd
+            }
+            if (width - currLeft >= minPanelW && bandH >= minPanelH) {
+                bandPanels.add(intArrayOf(currLeft, bTop, width, bBottom))
+            } else if (bandPanels.isNotEmpty()) {
+                // Absorb narrow right sliver or margin so right edge always reaches width
+                bandPanels[bandPanels.lastIndex][2] = width
+            }
+            if (bandPanels.isEmpty()) {
+                bandPanels.add(intArrayOf(0, bTop, width, bBottom))
+            } else {
+                // Always cover outer left and right edges (0..width) for every band
+                bandPanels[0][0] = 0
+                bandPanels[bandPanels.lastIndex][2] = width
+            }
+            rawPanels.addAll(bandPanels)
+        }
+
+        if (rawPanels.isEmpty()) {
+            rawPanels.add(intArrayOf(0, 0, width, height))
+        }
+
+        // Step 3: Borderless / huge-panel fallback — subdivide unsplit pages or tall panels into
+        // 2-3 overlapping vertical sub-sectors (10% overlap) while keeping crisp 2x2 grids intact.
+        val sectors = ArrayList<IntArray>(rawPanels.size + 2)
+        val noSplit = rawPanels.size == 1
+        for (panel in rawPanels) {
+            val pLeft = panel[0]
+            val pTop = panel[1]
+            val pRight = panel[2]
+            val pBottom = panel[3]
+            val panelW = pRight - pLeft
+            val panelH = pBottom - pTop
+            val isHugePanel = panelH > height * 0.52f ||
+                (panelH > height * 0.48f && panelW > width * 0.65f)
+
+            if (noSplit || isHugePanel) {
+                val desiredSubs = when {
+                    panelH > height * 0.72f -> 3
+                    panelH > height * 0.35f -> 2
+                    else -> 1
+                }
+                val subCount = if (noSplit) min(desiredSubs, safeMaxSectors) else desiredSubs
+                sectors.addAll(
+                    subdivideVerticalPanel(
+                        left = pLeft,
+                        top = pTop,
+                        right = pRight,
+                        bottom = pBottom,
+                        subCount = subCount,
+                        overlapFrac = 0.10f
+                    )
+                )
+            } else {
+                sectors.add(panel)
+            }
+        }
+
+        // Keep full-sized sectors and absorb any tiny sliver into its nearest kept sector (zero dropped area)
+        val filtered = ArrayList<IntArray>(sectors.size)
+        val droppedSlivers = ArrayList<IntArray>()
+        for (s in sectors) {
+            if ((s[2] - s[0]) >= minPanelW && (s[3] - s[1]) >= minPanelH) {
+                filtered.add(s)
+            } else {
+                droppedSlivers.add(s)
+            }
+        }
+        if (filtered.isEmpty()) {
+            filtered.add(intArrayOf(0, 0, width, height))
+        } else {
+            for (sliver in droppedSlivers) {
+                var bestIdx = 0
+                var bestUnionArea = Long.MAX_VALUE
+                for (i in filtered.indices) {
+                    val other = filtered[i]
+                    val uL = min(sliver[0], other[0])
+                    val uT = min(sliver[1], other[1])
+                    val uR = max(sliver[2], other[2])
+                    val uB = max(sliver[3], other[3])
+                    val uArea = (uR - uL).toLong() * (uB - uT).toLong()
+                    if (uArea < bestUnionArea) {
+                        bestUnionArea = uArea
+                        bestIdx = i
+                    }
+                }
+                val target = filtered[bestIdx]
+                target[0] = min(target[0], sliver[0])
+                target[1] = min(target[1], sliver[1])
+                target[2] = max(target[2], sliver[2])
+                target[3] = max(target[3], sliver[3])
+            }
+        }
+
+        // Clamp total sectors to maxSectors by merging smallest adjacent pair (zero dropped area)
+        while (filtered.size > safeMaxSectors) {
+            var smallestIdx = 0
+            var smallestArea = Long.MAX_VALUE
+            for (i in filtered.indices) {
+                val s = filtered[i]
+                val area = (s[2] - s[0]).toLong() * (s[3] - s[1]).toLong()
+                if (area < smallestArea) {
+                    smallestArea = area
+                    smallestIdx = i
+                }
+            }
+            val target = filtered[smallestIdx]
+            var bestNeighbor = -1
+            var bestUnionArea = Long.MAX_VALUE
+            for (j in filtered.indices) {
+                if (j == smallestIdx) continue
+                val other = filtered[j]
+                val uL = min(target[0], other[0])
+                val uT = min(target[1], other[1])
+                val uR = max(target[2], other[2])
+                val uB = max(target[3], other[3])
+                val uArea = (uR - uL).toLong() * (uB - uT).toLong()
+                if (uArea < bestUnionArea) {
+                    bestUnionArea = uArea
+                    bestNeighbor = j
+                }
+            }
+            if (bestNeighbor < 0) break
+            val other = filtered[bestNeighbor]
+            val merged = intArrayOf(
+                min(target[0], other[0]),
+                min(target[1], other[1]),
+                max(target[2], other[2]),
+                max(target[3], other[3])
+            )
+            val firstIdx = min(smallestIdx, bestNeighbor)
+            val secondIdx = max(smallestIdx, bestNeighbor)
+            filtered[firstIdx] = merged
+            filtered.removeAt(secondIdx)
+        }
+
+        // Guarantee 100% outer edge coverage: expand every outer-edge sector to 0 / width / height
+        val snapshot = Array(filtered.size) { idx -> filtered[idx].copyOf() }
+        for (i in filtered.indices) {
+            val s = snapshot[i]
+            var hasLeftNeighbor = false
+            var hasRightNeighbor = false
+            var hasTopNeighbor = false
+            var hasBottomNeighbor = false
+            for (j in snapshot.indices) {
+                if (i == j) continue
+                val o = snapshot[j]
+                val vertOverlap = min(s[3], o[3]) > max(s[1], o[1])
+                if (vertOverlap) {
+                    if (o[0] < s[0]) hasLeftNeighbor = true
+                    if (o[2] > s[2]) hasRightNeighbor = true
+                }
+                val horizOverlap = min(s[2], o[2]) > max(s[0], o[0])
+                if (horizOverlap) {
+                    if (o[1] < s[1]) hasTopNeighbor = true
+                    if (o[3] > s[3]) hasBottomNeighbor = true
+                }
+            }
+            val dst = filtered[i]
+            if (!hasLeftNeighbor && dst[0] > 0) dst[0] = 0
+            if (!hasRightNeighbor && dst[2] < width) dst[2] = width
+            if (!hasTopNeighbor && dst[1] > 0) dst[1] = 0
+            if (!hasBottomNeighbor && dst[3] < height) dst[3] = height
+        }
+
+        // Step 4: Reading-order sector sorting (top-to-bottom bands, RTL for Manga, LTR for HQ)
+        if (filtered.size <= 1) return filtered
+        val sortedByTop = filtered.sortedBy { it[1] }
+        val readingBands = mutableListOf<MutableList<IntArray>>()
+        for (box in sortedByTop) {
+            val boxTop = box[1]
+            val boxBottom = box[3]
+            val boxH = (boxBottom - boxTop).coerceAtLeast(1)
+            val boxCenterY = (boxTop + boxBottom) / 2
+            val targetBand = readingBands.lastOrNull()?.let { band ->
+                val bandTop = band.minOf { it[1] }
+                val bandBottom = band.maxOf { it[3] }
+                val bandH = (bandBottom - bandTop).coerceAtLeast(1)
+                val overlap = min(bandBottom, boxBottom) - max(bandTop, boxTop)
+                val sameRow = overlap > min(boxH, bandH) * 0.35f ||
+                    abs(boxCenterY - (bandTop + bandBottom) / 2) < bandH * 0.45f
+                if (sameRow) band else null
+            }
+            if (targetBand != null) {
+                targetBand.add(box)
+            } else {
+                readingBands.add(mutableListOf(box))
+            }
+        }
+
+        return readingBands.flatMap { band ->
+            when (mode) {
+                DetectedComicMode.MANGA_RTL -> band.sortedByDescending { (it[0] + it[2]) / 2 }
+                DetectedComicMode.WESTERN_LTR -> band.sortedBy { (it[0] + it[2]) / 2 }
+            }
+        }
+    }
+
+    /**
+     * Fast Bitmap wrapper for detectPanelsOrSectorsFromLuma: downsamples bitmap by 4x
+     * (or 2x if width < 480) into a compact 1-byte luma buffer using bulk row getPixels,
+     * detects comic panels or borderless sectors in natural reading order, maps rects back
+     * to bitmap coordinates with +12px clamped overlap padding on interior borders, and falls
+     * back to 1x3 horizontal strips if detection returns empty.
+     */
+    fun detectComicPanelsOrSectors(
+        bitmap: Bitmap,
+        mode: DetectedComicMode,
+        maxSectors: Int = 6
+    ): List<Rect> {
+        val width = bitmap.width
+        val height = bitmap.height
+        if (width <= 0 || height <= 0) return emptyList()
+
+        val safeMaxSectors = maxSectors.coerceAtLeast(1)
+        val step = if (width < 480) 2 else 4
+        val dsW = width / step
+        val dsH = height / step
+
+        val boxes = if (dsW >= 16 && dsH >= 16) {
+            val luma = ByteArray(dsW * dsH)
+            val rowPixels = IntArray(width)
+            val halfStep = step / 2
+            for (dy in 0 until dsH) {
+                val srcY = (dy * step + halfStep).coerceIn(0, height - 1)
+                bitmap.getPixels(rowPixels, 0, width, 0, srcY, width, 1)
+                val dstRowOffset = dy * dsW
+                for (dx in 0 until dsW) {
+                    val srcX = (dx * step + halfStep).coerceIn(0, width - 1)
+                    val px = rowPixels[srcX]
+                    val r = (px shr 16) and 0xFF
+                    val g = (px shr 8) and 0xFF
+                    val b = px and 0xFF
+                    luma[dstRowOffset + dx] = ((r * 77 + g * 150 + b * 29) shr 8).toByte()
+                }
+            }
+            detectPanelsOrSectorsFromLuma(
+                luma = luma,
+                width = dsW,
+                height = dsH,
+                mode = mode,
+                maxSectors = safeMaxSectors
+            )
+        } else {
+            emptyList()
+        }
+
+        if (boxes.isEmpty()) {
+            val fallbackRows = min(3, safeMaxSectors)
+            return buildOverlappingTiles(
+                width = width,
+                height = height,
+                cols = 1,
+                rows = fallbackRows,
+                overlapFrac = 0.12f
+            ).map { tile -> Rect(tile[0], tile[1], tile[2], tile[3]) }
+        }
+
+        val pad = 12
+        val result = ArrayList<Rect>(boxes.size)
+        for (b in boxes) {
+            val rawLeft = if (b[0] <= 0) 0 else b[0] * step - pad
+            val rawTop = if (b[1] <= 0) 0 else b[1] * step - pad
+            val rawRight = if (b[2] >= dsW) width else b[2] * step + pad
+            val rawBottom = if (b[3] >= dsH) height else b[3] * step + pad
+            val left = rawLeft.coerceIn(0, width - 1)
+            val top = rawTop.coerceIn(0, height - 1)
+            val right = rawRight.coerceIn(left + 1, width)
+            val bottom = rawBottom.coerceIn(top + 1, height)
+            result.add(Rect(left, top, right, bottom))
+        }
+        return result
     }
 
     internal fun luminance(color: Int): Int {

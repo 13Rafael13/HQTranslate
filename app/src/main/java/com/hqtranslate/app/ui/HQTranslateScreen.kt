@@ -20,6 +20,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Home
+import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -323,14 +324,14 @@ private fun DashboardTab(
                             .padding(10.dp)
                     ) {
                         Text(
-                            "Atalhos nos balões traduzidos",
+                            "Gestos e Atalhos",
                             style = MaterialTheme.typography.labelMedium,
                             fontWeight = FontWeight.SemiBold,
                             color = MaterialTheme.colorScheme.primary
                         )
                         Spacer(Modifier.height(2.dp))
                         Text(
-                            "• Toque duplo: corrigir a fala e salvar termo no Glossário.\n• Segurar o balão: ouvir a pronúncia ou copiar o texto original.",
+                            "• Toque no botão: Traduzir por setores / Esconder\n• Toque em texto faltando: Traduz só ali e acumula na tela\n• Toque em 1 balão: Re-analisa focado (fontes difíceis/coloridas)\n• 2 toques no balão: Corrigir / Glossário\n• Segure no balão: Juntar balões / Ouvir / Copiar\n• Arraste no balão: Lupa (acumula!) • Chacoalhe: Menu e Área",
                             style = MaterialTheme.typography.bodySmall,
                             color = Color(0xFFC5CBE0)
                         )
@@ -339,7 +340,104 @@ private fun DashboardTab(
             }
         }
 
-        // 2) Ideia 8: Idioma de Entrada + pacotes offline
+        // 2) Privacidade & Modo Anônimo
+        item {
+            Card(
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                shape = RoundedCornerShape(16.dp)
+            ) {
+                Column(modifier = Modifier.padding(16.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(
+                            imageVector = Icons.Default.Lock,
+                            contentDescription = null,
+                            tint = if (settings.incognitoMode) {
+                                Color(0xFFC084FC)
+                            } else {
+                                MaterialTheme.colorScheme.primary
+                            }
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            "Privacidade & Modo Anônimo",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+
+                    if (settings.incognitoMode) {
+                        Spacer(Modifier.height(10.dp))
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(Color(0xFF2B1F42))
+                                .padding(10.dp)
+                        ) {
+                            Text(
+                                "Ativo: histórico apagado e nada é salvo (nem cache nem aprendizado).",
+                                style = MaterialTheme.typography.bodySmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = Color(0xFFE9D5FF)
+                            )
+                        }
+                    }
+
+                    Spacer(Modifier.height(10.dp))
+
+                    SettingToggleRow(
+                        title = "Modo Anônimo",
+                        subtitle = if (settings.incognitoMode) {
+                            "Nenhuma tradução, cache ou aprendizado é gravado enquanto estiver ativo."
+                        } else {
+                            "Apaga o histórico atual e impede salvar cache, histórico ou aprendizado."
+                        },
+                        checked = settings.incognitoMode,
+                        onCheckedChange = { enabled ->
+                            if (enabled) {
+                                app.contextMemory.clearAll()
+                                app.phraseCache.clear()
+                                app.frequencyLearner.clear()
+                            }
+                            app.preferences.update { it.copy(incognitoMode = enabled) }
+                        }
+                    )
+
+                    Spacer(Modifier.height(10.dp))
+                    HorizontalDivider(color = Color(0xFF283049))
+                    Spacer(Modifier.height(10.dp))
+
+                    SettingToggleRow(
+                        title = "Salvar histórico de mensagens traduzidas",
+                        subtitle = if (settings.incognitoMode) {
+                            "Bloqueado pelo Modo Anônimo."
+                        } else {
+                            "Desative para não gravar nenhuma fala traduzida na aba Memória."
+                        },
+                        checked = settings.effectiveSaveHistory,
+                        enabled = !settings.incognitoMode,
+                        onCheckedChange = { enabled ->
+                            app.preferences.update { it.copy(saveTranslationHistory = enabled) }
+                        }
+                    )
+
+                    Spacer(Modifier.height(12.dp))
+
+                    OutlinedButton(
+                        onClick = {
+                            app.contextMemory.clearAll()
+                            app.phraseCache.clear()
+                            app.frequencyLearner.clear()
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("Apagar histórico e cache agora")
+                    }
+                }
+            }
+        }
+
+        // 3) Ideia 8: Idioma de Entrada + pacotes offline
         item {
             Card(
                 colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
@@ -480,10 +578,46 @@ private fun DashboardTab(
                     )
                     Spacer(Modifier.height(4.dp))
                     Text(
-                        "Traduzir só uma parte deixa o OCR 2x mais rápido. Dica: segure o botão lateral para alternar rápido.",
+                        "Traduzir só uma parte deixa o OCR 2x mais rápido e evita barras fixas.",
                         style = MaterialTheme.typography.bodySmall,
                         color = Color(0xFFB4BBD2)
                     )
+                    Spacer(Modifier.height(10.dp))
+                    val area = settings.customWorkArea
+                    if (settings.customWorkAreaEnabled && area.isValid) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(MaterialTheme.colorScheme.surfaceVariant)
+                                .padding(horizontal = 10.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Text(
+                                "Área personalizada ativa (${((area.right - area.left) * 100).toInt()}% × ${((area.bottom - area.top) * 100).toInt()}%)",
+                                style = MaterialTheme.typography.bodySmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.secondary,
+                                modifier = Modifier.weight(1f)
+                            )
+                            Spacer(Modifier.width(8.dp))
+                            OutlinedButton(
+                                onClick = {
+                                    app.preferences.update { it.copy(customWorkAreaEnabled = false) }
+                                },
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                            ) {
+                                Text("Usar Tela Inteira", style = MaterialTheme.typography.labelMedium)
+                            }
+                        }
+                    } else {
+                        Text(
+                            "Dica: chacoalhe rápido o botão lateral em qualquer app para desenhar a área exata da HQ na tela.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = Color(0xFF9EA6C2)
+                        )
+                    }
                     Spacer(Modifier.height(10.dp))
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         FilterChip(
@@ -514,6 +648,11 @@ private fun DashboardTab(
                     Text(
                         "Ignorar bordas fixas (topo/rodapé): ${settings.trimMarginPercent}%",
                         style = MaterialTheme.typography.bodySmall
+                    )
+                    Text(
+                        "Padrão 0% para não cortar textos nas bordas.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = Color(0xFFA0A7C0)
                     )
                     Slider(
                         value = settings.trimMarginPercent.toFloat(),
@@ -798,6 +937,7 @@ private fun SettingToggleRow(
     title: String,
     subtitle: String,
     checked: Boolean,
+    enabled: Boolean = true,
     onCheckedChange: (Boolean) -> Unit
 ) {
     Row(
@@ -806,15 +946,23 @@ private fun SettingToggleRow(
         horizontalArrangement = Arrangement.SpaceBetween
     ) {
         Column(modifier = Modifier.weight(1f)) {
-            Text(title, fontWeight = FontWeight.Medium)
+            Text(
+                title,
+                fontWeight = FontWeight.Medium,
+                color = if (enabled) MaterialTheme.colorScheme.onSurface else Color(0xFF7C839E)
+            )
             Text(
                 subtitle,
                 style = MaterialTheme.typography.bodySmall,
-                color = Color(0xFFA0A7C0)
+                color = if (enabled) Color(0xFFA0A7C0) else Color(0xFF6B728E)
             )
         }
         Spacer(Modifier.width(8.dp))
-        Switch(checked = checked, onCheckedChange = onCheckedChange)
+        Switch(
+            checked = checked,
+            onCheckedChange = onCheckedChange,
+            enabled = enabled
+        )
     }
 }
 
@@ -1052,6 +1200,7 @@ private fun GlossaryTab(app: HQTranslateApp) {
 @Composable
 private fun MemoryHistoryTab(app: HQTranslateApp) {
     val history by app.contextMemory.history.collectAsState()
+    val settings by app.preferences.settings.collectAsState()
 
     Column(
         modifier = Modifier
@@ -1066,17 +1215,77 @@ private fun MemoryHistoryTab(app: HQTranslateApp) {
             Text(
                 "Contexto das Últimas Falas (${history.size})",
                 style = MaterialTheme.typography.titleMedium,
-                fontWeight = FontWeight.Bold
+                fontWeight = FontWeight.Bold,
+                modifier = Modifier.weight(1f)
             )
-            OutlinedButton(onClick = { app.contextMemory.clearAll() }) {
+            Spacer(Modifier.width(8.dp))
+            OutlinedButton(
+                onClick = { app.contextMemory.clearAll() },
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+            ) {
                 Text("Limpar")
             }
         }
         Spacer(Modifier.height(8.dp))
 
+        Card(
+            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+            shape = RoundedCornerShape(12.dp)
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        "Salvar histórico de traduções",
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontWeight = FontWeight.Medium,
+                        color = if (!settings.incognitoMode) {
+                            MaterialTheme.colorScheme.onSurface
+                        } else {
+                            Color(0xFF7C839E)
+                        }
+                    )
+                    Text(
+                        when {
+                            settings.incognitoMode -> "Bloqueado pelo Modo Anônimo"
+                            settings.saveTranslationHistory -> "Gravando últimas falas traduzidas"
+                            else -> "Desativado — novas falas não serão salvas"
+                        },
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (settings.incognitoMode) {
+                            Color(0xFFC084FC)
+                        } else {
+                            Color(0xFFA0A7C0)
+                        }
+                    )
+                }
+                Spacer(Modifier.width(8.dp))
+                Switch(
+                    checked = settings.effectiveSaveHistory,
+                    enabled = !settings.incognitoMode,
+                    onCheckedChange = { enabled ->
+                        app.preferences.update { it.copy(saveTranslationHistory = enabled) }
+                    }
+                )
+            }
+        }
+        Spacer(Modifier.height(10.dp))
+
         if (history.isEmpty()) {
             Text(
-                "Nenhuma fala traduzida ainda. Quando você traduzir uma página, o texto original e o ajuste da IA aparecerão aqui.",
+                when {
+                    settings.incognitoMode ->
+                        "Modo Anônimo ativo: o histórico foi apagado e nenhuma tradução está sendo salva."
+                    !settings.saveTranslationHistory ->
+                        "Salvamento de histórico desativado. Ative a opção acima se quiser registrar as últimas falas."
+                    else ->
+                        "Nenhuma fala traduzida ainda. Quando você traduzir uma página, o texto original e o ajuste da IA aparecerão aqui."
+                },
                 color = Color(0xFFA0A7C0)
             )
         } else {

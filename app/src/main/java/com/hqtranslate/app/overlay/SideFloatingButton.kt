@@ -14,11 +14,94 @@ import kotlin.math.abs
 import kotlin.math.roundToInt
 
 /**
+ * Pure JVM-testable horizontal quick-shake detector.
+ * Tracks horizontal travel direction and counts rapid direction reversals
+ * of at least reversalThresholdPx within windowMs.
+ */
+internal class ShakeGestureTracker(
+    private val reversalThresholdPx: Float,
+    private val windowMs: Long = 650L,
+    private val requiredReversals: Int = 3
+) {
+    private var hasStart = false
+    private var anchorX = 0f
+    private var extremeX = 0f
+    private var direction = 0 // -1 = left, 0 = none yet, +1 = right
+    private val reversalTimestamps = ArrayDeque<Long>()
+
+    fun reset() {
+        hasStart = false
+        anchorX = 0f
+        extremeX = 0f
+        direction = 0
+        reversalTimestamps.clear()
+    }
+
+    fun onSample(rawX: Float, timeMs: Long): Boolean {
+        val threshold = reversalThresholdPx.coerceAtLeast(1f)
+        if (!hasStart) {
+            hasStart = true
+            anchorX = rawX
+            extremeX = rawX
+            direction = 0
+            return false
+        }
+
+        pruneExpired(timeMs)
+
+        when (direction) {
+            0 -> {
+                val delta = rawX - anchorX
+                if (delta >= threshold) {
+                    direction = 1
+                    extremeX = rawX
+                } else if (delta <= -threshold) {
+                    direction = -1
+                    extremeX = rawX
+                }
+            }
+            1 -> {
+                if (rawX > extremeX) {
+                    extremeX = rawX
+                } else if (extremeX - rawX >= threshold) {
+                    direction = -1
+                    extremeX = rawX
+                    return recordReversal(timeMs)
+                }
+            }
+            -1 -> {
+                if (rawX < extremeX) {
+                    extremeX = rawX
+                } else if (rawX - extremeX >= threshold) {
+                    direction = 1
+                    extremeX = rawX
+                    return recordReversal(timeMs)
+                }
+            }
+        }
+        return false
+    }
+
+    private fun recordReversal(timeMs: Long): Boolean {
+        reversalTimestamps.addLast(timeMs)
+        pruneExpired(timeMs)
+        return reversalTimestamps.size >= requiredReversals
+    }
+
+    private fun pruneExpired(nowMs: Long) {
+        while (reversalTimestamps.isNotEmpty() && (nowMs - reversalTimestamps.first()) > windowMs) {
+            reversalTimestamps.removeFirst()
+        }
+    }
+}
+
+/**
  * Compact edge-docked floating side button ("botão do lado").
  * - Single tap: Translate current screen, cancel an in-progress scan, or toggle the overlay mask
  * - Drag along edge: Move up/down to stay out of the way of comic panels
  * - Drag into screen interior (Ideia 2 - Lupa/Alvo): Turns into a crosshair target and releasing
  *   translates ONLY the bubble underneath the button, then snaps back to the nearest edge
+ * - Quick horizontal shake: Opens floating Quick Settings & Work Area Selector overlay
  * - Idle fade & tuck (Ideia 1): Smoothly fades to semi-transparent and scales down after 3s of inactivity
  * - Long press: Cycle active scan zone (Full / Top Half / Bottom Half / Center)
  */
@@ -29,7 +112,8 @@ class SideFloatingButton(
     private val onLongPressMenu: () -> Unit,
     private val onDragged: (deltaX: Int, deltaY: Int) -> Unit,
     private val onDragFinished: () -> Unit,
-    private val onDropTargetLupa: (rawX: Float, rawY: Float) -> Unit = { _, _ -> }
+    private val onDropTargetLupa: (rawX: Float, rawY: Float) -> Unit = { _, _ -> },
+    private val onQuickShakeSettings: () -> Unit = {}
 ) : View(context) {
 
     var isBusy: Boolean = false
@@ -72,6 +156,11 @@ class SideFloatingButton(
 
     private val density = resources.displayMetrics.density
     private val touchSlop = ViewConfiguration.get(context).scaledTouchSlop
+    private val shakeTracker = ShakeGestureTracker(
+        reversalThresholdPx = SHAKE_REVERSAL_DP * density,
+        windowMs = SHAKE_WINDOW_MS,
+        requiredReversals = SHAKE_REQUIRED_REVERSALS
+    )
     private var initialRawX = 0f
     private var initialRawY = 0f
     private var appliedDragX = 0
@@ -79,9 +168,10 @@ class SideFloatingButton(
     private var isDragging = false
     private var isInTargetZone = false
     private var longPressTriggered = false
+    private var shakeTriggered = false
 
     private val longPressRunnable = Runnable {
-        if (!isDragging && !isBusy) {
+        if (!isDragging && !isBusy && !shakeTriggered) {
             longPressTriggered = true
             onLongPressMenu()
         }
@@ -158,6 +248,8 @@ class SideFloatingButton(
         animate().cancel()
         isDragging = false
         isInTargetZone = false
+        shakeTriggered = false
+        shakeTracker.reset()
         super.onDetachedFromWindow()
     }
 
@@ -218,6 +310,9 @@ class SideFloatingButton(
                 isDragging = false
                 isInTargetZone = false
                 longPressTriggered = false
+                shakeTriggered = false
+                shakeTracker.reset()
+                shakeTracker.onSample(event.rawX, event.eventTime)
                 if (!isBusy) {
                     postDelayed(longPressRunnable, LONG_PRESS_MS)
                 }
@@ -225,6 +320,8 @@ class SideFloatingButton(
             }
 
             MotionEvent.ACTION_MOVE -> {
+                if (shakeTriggered) return true
+
                 val totalDx = abs(event.rawX - initialRawX)
                 val totalDy = abs(event.rawY - initialRawY)
                 if (!isDragging && (totalDx > touchSlop || totalDy > touchSlop)) {
@@ -232,6 +329,21 @@ class SideFloatingButton(
                     removeCallbacks(longPressRunnable)
                 }
                 if (isDragging) {
+                    if (shakeTracker.onSample(event.rawX, event.eventTime)) {
+                        shakeTriggered = true
+                        isDragging = false
+                        appliedDragX = 0
+                        appliedDragY = 0
+                        if (isInTargetZone) {
+                            isInTargetZone = false
+                            invalidate()
+                        }
+                        onDragFinished()
+                        onQuickShakeSettings()
+                        scheduleIdleFade()
+                        return true
+                    }
+
                     // Cumulative offset from initialRawX/Y eliminates fractional toInt() drift
                     val cumulativeX = (event.rawX - initialRawX).roundToInt()
                     val cumulativeY = (event.rawY - initialRawY).roundToInt()
@@ -254,6 +366,21 @@ class SideFloatingButton(
 
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                 removeCallbacks(longPressRunnable)
+                shakeTracker.reset()
+
+                if (shakeTriggered) {
+                    shakeTriggered = false
+                    isDragging = false
+                    appliedDragX = 0
+                    appliedDragY = 0
+                    if (isInTargetZone) {
+                        isInTargetZone = false
+                        invalidate()
+                    }
+                    scheduleIdleFade()
+                    return true
+                }
+
                 val wasDragging = isDragging
                 val droppedInTarget =
                     wasDragging && isInTargetZone && targetLupaEnabled && event.actionMasked == MotionEvent.ACTION_UP
@@ -295,5 +422,8 @@ class SideFloatingButton(
         private const val IDLE_SCALE = 0.86f
         private const val LONG_PRESS_MS = 550L
         private const val INTERIOR_MARGIN_FRACTION = 0.20f
+        private const val SHAKE_REVERSAL_DP = 26f
+        private const val SHAKE_WINDOW_MS = 650L
+        private const val SHAKE_REQUIRED_REVERSALS = 3
     }
 }

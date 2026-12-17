@@ -1,9 +1,13 @@
 package com.hqtranslate.app
 
 import com.hqtranslate.app.core.ComicOcrEngine
+import com.hqtranslate.app.core.CustomWorkArea
+import com.hqtranslate.app.core.DetectedComicMode
 import com.hqtranslate.app.core.ImageAnalysis
 import com.hqtranslate.app.core.PhraseCacheMode
+import com.hqtranslate.app.data.UserSettings
 import com.hqtranslate.app.overlay.OverlayMaskView
+import com.hqtranslate.app.overlay.ShakeGestureTracker
 import com.hqtranslate.app.translation.ComicIdiomsDictionary
 import com.hqtranslate.app.translation.FastOfflineTranslator
 import com.hqtranslate.app.translation.FrequencyLearner
@@ -730,4 +734,450 @@ class HardIdiomsAndStressTest {
         assertEquals(2.5f, ComicOcrEngine.computeWhiteBubbleRescueScale(300, 140), 0.01f)
         assertEquals(2.0f, ComicOcrEngine.computeWhiteBubbleRescueScale(550, 200), 0.01f)
     }
+
+    @Test
+    fun detectPanelsOrSectorsFromLuma2x2PageRespectsMangaRtlAndWesternLtrOrder() {
+        val w = 200
+        val h = 240
+        // Fill page with high-variance textured comic art (luma 40..199, never a uniform gutter)
+        val luma = ByteArray(w * h)
+        for (y in 0 until h) {
+            for (x in 0 until w) {
+                luma[y * w + x] = (40 + ((x * 37 + y * 53) % 160)).toByte()
+            }
+        }
+        // Horizontal white gutter across y = 116..123
+        for (y in 116..123) {
+            for (x in 0 until w) {
+                luma[y * w + x] = 250.toByte()
+            }
+        }
+        // Vertical white gutter across x = 96..103
+        for (y in 0 until h) {
+            for (x in 96..103) {
+                luma[y * w + x] = 250.toByte()
+            }
+        }
+
+        // MANGA_RTL: Top-Right -> Top-Left -> Bottom-Right -> Bottom-Left
+        val rtl = ImageAnalysis.detectPanelsOrSectorsFromLuma(
+            luma = luma,
+            width = w,
+            height = h,
+            mode = DetectedComicMode.MANGA_RTL
+        )
+        assertEquals("Expected 4 panels for 2x2 MANGA_RTL page", 4, rtl.size)
+        // Panel 0: Top-Right
+        assertEquals(104, rtl[0][0])
+        assertEquals(0, rtl[0][1])
+        assertEquals(200, rtl[0][2])
+        assertEquals(116, rtl[0][3])
+        // Panel 1: Top-Left
+        assertEquals(0, rtl[1][0])
+        assertEquals(0, rtl[1][1])
+        assertEquals(96, rtl[1][2])
+        assertEquals(116, rtl[1][3])
+        // Panel 2: Bottom-Right
+        assertEquals(104, rtl[2][0])
+        assertEquals(124, rtl[2][1])
+        assertEquals(200, rtl[2][2])
+        assertEquals(240, rtl[2][3])
+        // Panel 3: Bottom-Left
+        assertEquals(0, rtl[3][0])
+        assertEquals(124, rtl[3][1])
+        assertEquals(96, rtl[3][2])
+        assertEquals(240, rtl[3][3])
+
+        // WESTERN_LTR: Top-Left -> Top-Right -> Bottom-Left -> Bottom-Right
+        val ltr = ImageAnalysis.detectPanelsOrSectorsFromLuma(
+            luma = luma,
+            width = w,
+            height = h,
+            mode = DetectedComicMode.WESTERN_LTR
+        )
+        assertEquals("Expected 4 panels for 2x2 WESTERN_LTR page", 4, ltr.size)
+        // Panel 0: Top-Left
+        assertEquals(0, ltr[0][0])
+        assertEquals(0, ltr[0][1])
+        assertEquals(96, ltr[0][2])
+        assertEquals(116, ltr[0][3])
+        // Panel 1: Top-Right
+        assertEquals(104, ltr[1][0])
+        assertEquals(0, ltr[1][1])
+        assertEquals(200, ltr[1][2])
+        assertEquals(116, ltr[1][3])
+        // Panel 2: Bottom-Left
+        assertEquals(0, ltr[2][0])
+        assertEquals(124, ltr[2][1])
+        assertEquals(96, ltr[2][2])
+        assertEquals(240, ltr[2][3])
+        // Panel 3: Bottom-Right
+        assertEquals(104, ltr[3][0])
+        assertEquals(124, ltr[3][1])
+        assertEquals(200, ltr[3][2])
+        assertEquals(240, ltr[3][3])
+    }
+
+    @Test
+    fun detectPanelsOrSectorsFromLumaBorderlessWebtoonFallbackSubdividesFullHeight() {
+        val w = 200
+        val h = 360
+        // Full textured borderless webtoon art (no clean horizontal or vertical gutters)
+        val luma = ByteArray(w * h)
+        for (y in 0 until h) {
+            for (x in 0 until w) {
+                luma[y * w + x] = (((x * 31 + y * 67 + (x xor y) * 13) and 0xFF)).toByte()
+            }
+        }
+
+        val sectors = ImageAnalysis.detectPanelsOrSectorsFromLuma(
+            luma = luma,
+            width = w,
+            height = h,
+            mode = DetectedComicMode.MANGA_RTL,
+            maxSectors = 6
+        )
+        assertTrue("Expected 2..6 fallback sectors, got ${sectors.size}", sectors.size in 2..6)
+        assertEquals("First sector must start at top=0", 0, sectors.first()[1])
+        assertEquals("Last sector must reach bottom=height", h, sectors.last()[3])
+
+        for (i in sectors.indices) {
+            val s = sectors[i]
+            assertEquals("Sector $i should cover full width left=0", 0, s[0])
+            assertEquals("Sector $i should cover full width right=$w", w, s[2])
+            assertTrue("Sector $i must have positive height", s[3] > s[1])
+            if (i + 1 < sectors.size) {
+                val next = sectors[i + 1]
+                assertTrue("Sectors must be strictly ordered top-to-bottom", s[1] < next[1])
+                assertTrue(
+                    "Adjacent fallback sectors must cover full height without gaps (${s[3]} < ${next[1]})",
+                    s[3] >= next[1]
+                )
+            }
+        }
+    }
+
+    @Test
+    fun shakeGestureTrackerDetectsRapidReversalsAndRejectsSmoothOrSlowDrags() {
+        val tracker = ShakeGestureTracker(
+            reversalThresholdPx = 40f,
+            windowMs = 650L,
+            requiredReversals = 3
+        )
+
+        // a) 3 rapid horizontal direction reversals within 650ms -> returns true
+        assertFalse(tracker.onSample(100f, 0L))
+        assertFalse(tracker.onSample(160f, 50L))   // initial move right (+60px)
+        assertFalse(tracker.onSample(100f, 120L))  // reversal #1: right -> left (-60px)
+        assertFalse(tracker.onSample(165f, 200L))  // reversal #2: left -> right (+65px)
+        assertTrue(
+            "3rd rapid horizontal reversal within 650ms must trigger shake",
+            tracker.onSample(105f, 280L)           // reversal #3: right -> left (-60px)
+        )
+
+        // b) Smooth one-way drag (Lupa) -> always returns false (even with tiny jitter < threshold)
+        tracker.reset()
+        var x = 100f
+        var t = 0L
+        for (step in 0 until 20) {
+            assertFalse("Smooth one-way drag must never trigger shake", tracker.onSample(x, t))
+            // Tiny sub-threshold jitter should not count as a reversal
+            assertFalse("Sub-threshold jitter must never trigger shake", tracker.onSample(x - 6f, t + 10L))
+            x += 25f
+            t += 25L
+        }
+
+        // c) Slow reversals outside the 650ms window -> returns false
+        tracker.reset()
+        assertFalse(tracker.onSample(100f, 0L))
+        assertFalse(tracker.onSample(160f, 100L))  // move right
+        assertFalse(tracker.onSample(100f, 400L))  // reversal #1 at 400ms
+        assertFalse(tracker.onSample(160f, 800L))  // reversal #2 at 800ms (#1 still in window)
+        assertFalse(
+            "Slow 3rd reversal after #1 expired (>650ms) must return false",
+            tracker.onSample(100f, 1200L)          // #1 at 400ms expired (800ms > 650ms) -> only 2 in window
+        )
+        assertFalse(
+            "Continued slow oscillation must still return false",
+            tracker.onSample(160f, 1600L)          // #2 at 800ms expired -> only 2 in window
+        )
+    }
+
+    @Test
+    fun customWorkAreaIsValidAcceptsValidBoundsAndRejectsTinyOrInvertedAreas() {
+        // Valid areas
+        assertTrue("Default CustomWorkArea must be valid", CustomWorkArea().isValid)
+        assertTrue(CustomWorkArea(0.10f, 0.10f, 0.90f, 0.90f).isValid)
+        assertTrue(CustomWorkArea(0.0f, 0.0f, 0.12f, 0.10f).isValid)
+        assertTrue(CustomWorkArea(0.88f, 0.90f, 1.0f, 1.0f).isValid)
+
+        // Tiny width (< 0.12f) or tiny height (< 0.10f)
+        assertFalse("Tiny width must be invalid", CustomWorkArea(0.40f, 0.20f, 0.45f, 0.80f).isValid)
+        assertFalse("Tiny height must be invalid", CustomWorkArea(0.10f, 0.40f, 0.90f, 0.45f).isValid)
+        assertFalse("Zero-size area must be invalid", CustomWorkArea(0.50f, 0.50f, 0.50f, 0.50f).isValid)
+
+        // Inverted coordinates
+        assertFalse("Inverted X must be invalid", CustomWorkArea(0.80f, 0.10f, 0.20f, 0.90f).isValid)
+        assertFalse("Inverted Y must be invalid", CustomWorkArea(0.10f, 0.80f, 0.90f, 0.20f).isValid)
+
+        // Out-of-range coordinates
+        assertFalse("Negative left must be invalid", CustomWorkArea(-0.10f, 0.10f, 0.90f, 0.90f).isValid)
+        assertFalse("Right > 1f must be invalid", CustomWorkArea(0.10f, 0.10f, 1.05f, 0.90f).isValid)
+        assertFalse("Negative top must be invalid", CustomWorkArea(0.10f, -0.05f, 0.90f, 0.90f).isValid)
+        assertFalse("Bottom > 1f must be invalid", CustomWorkArea(0.10f, 0.10f, 0.90f, 1.10f).isValid)
+    }
+
+    @Test
+    fun detectPanelsOrSectorsFromLumaCoversFullEdgesWithOuterMarginsAndEdgeSlivers() {
+        // Default UserSettings must never clip top/bottom edges
+        assertEquals(0, UserSettings().trimMarginPercent)
+
+        val w = 200
+        val h = 240
+
+        // Case A: 2x2 panels surrounded by wide white outer margins on all 4 sides
+        val lumaWithMargins = ByteArray(w * h) { 250.toByte() }
+        for (y in 20 until 220) {
+            if (y in 116..123) continue // horizontal interior gutter
+            for (x in 20 until 180) {
+                if (x in 96..103) continue // vertical interior gutter
+                lumaWithMargins[y * w + x] = (40 + ((x * 37 + y * 53) % 160)).toByte()
+            }
+        }
+
+        for (mode in listOf(DetectedComicMode.MANGA_RTL, DetectedComicMode.WESTERN_LTR)) {
+            val sectors = ImageAnalysis.detectPanelsOrSectorsFromLuma(
+                luma = lumaWithMargins,
+                width = w,
+                height = h,
+                mode = mode
+            )
+            assertTrue("Expected at least 2 sectors with outer margins", sectors.size >= 2)
+            assertEquals("Union must reach left=0 ($mode)", 0, sectors.minOf { it[0] })
+            assertEquals("Union must reach right=$w ($mode)", w, sectors.maxOf { it[2] })
+            assertEquals("Union must reach top=0 ($mode)", 0, sectors.minOf { it[1] })
+            assertEquals("Union must reach bottom=$h ($mode)", h, sectors.maxOf { it[3] })
+            // Verify every outer rim sector expands all the way to the page boundary
+            for (s in sectors) {
+                assertTrue("Sector width > 0", s[2] > s[0])
+                assertTrue("Sector height > 0", s[3] > s[1])
+                assertTrue("Sector within 0..w", s[0] >= 0 && s[2] <= w)
+                assertTrue("Sector within 0..h", s[1] >= 0 && s[3] <= h)
+            }
+        }
+
+        // Case B: Textured narrow edge slivers (< minPanelW/minPanelH) on ALL 4 edges separated by gutters
+        val lumaWithEdgeSlivers = ByteArray(w * h)
+        for (y in 0 until h) {
+            for (x in 0 until w) {
+                lumaWithEdgeSlivers[y * w + x] = (35 + ((x * 29 + y * 61) % 170)).toByte()
+            }
+        }
+        // Horizontal gutters cutting off a 12px top sliver (y=0..11) and 14px bottom sliver (y=226..239)
+        for (y in listOf(12, 13, 14, 15, 16, 221, 222, 223, 224, 225)) {
+            for (x in 0 until w) lumaWithEdgeSlivers[y * w + x] = 250.toByte()
+        }
+        // Vertical gutters cutting off a 15px left sliver (x=0..14) and 14px right sliver (x=186..199)
+        // plus an interior vertical gutter at x=96..103
+        for (y in 0 until h) {
+            for (x in listOf(15, 16, 17, 18, 19, 96, 97, 98, 99, 100, 101, 102, 103, 180, 181, 182, 183, 184, 185)) {
+                lumaWithEdgeSlivers[y * w + x] = 250.toByte()
+            }
+        }
+
+        val sliverSectors = ImageAnalysis.detectPanelsOrSectorsFromLuma(
+            luma = lumaWithEdgeSlivers,
+            width = w,
+            height = h,
+            mode = DetectedComicMode.MANGA_RTL
+        )
+        assertTrue("Expected valid sectors after sliver absorption", sliverSectors.isNotEmpty())
+        assertEquals("Left edge sliver must not be dropped (left=0)", 0, sliverSectors.minOf { it[0] })
+        assertEquals("Right edge sliver must not be dropped (right=$w)", w, sliverSectors.maxOf { it[2] })
+        assertEquals("Top edge sliver must not be dropped (top=0)", 0, sliverSectors.minOf { it[1] })
+        assertEquals("Bottom edge sliver must not be dropped (bottom=$h)", h, sliverSectors.maxOf { it[3] })
+
+        // Every pixel along the 4 page edges must be covered by at least one sector (except interior gutter gaps)
+        assertTrue(
+            "Top-left corner (0,0) must be covered",
+            sliverSectors.any { 0 in it[0] until it[2] && 0 in it[1] until it[3] }
+        )
+        assertTrue(
+            "Top-right corner (w-1,0) must be covered",
+            sliverSectors.any { (w - 1) in it[0] until it[2] && 0 in it[1] until it[3] }
+        )
+        assertTrue(
+            "Bottom-left corner (0,h-1) must be covered",
+            sliverSectors.any { 0 in it[0] until it[2] && (h - 1) in it[1] until it[3] }
+        )
+        assertTrue(
+            "Bottom-right corner (w-1,h-1) must be covered",
+            sliverSectors.any { (w - 1) in it[0] until it[2] && (h - 1) in it[1] until it[3] }
+        )
+    }
+
+    @Test
+    fun invertLumaInPlaceAndComputeMeanLumaInvertWhiteTextOnBlackPanelCleanly() {
+        assertEquals(0, ImageAnalysis.computeMeanLuma(ByteArray(0)))
+
+        // Dark manhwa panel: 80% black background (15) + 20% white text glyphs (240)
+        val total = 100
+        val luma = ByteArray(total) { idx ->
+            if (idx % 5 == 0) 240.toByte() else 15.toByte()
+        }
+        val originalCopy = luma.copyOf()
+
+        // Mean before inversion: (20 * 240 + 80 * 15) / 100 = 6000 / 100 = 60 (dark < 120)
+        val meanBefore = ImageAnalysis.computeMeanLuma(luma)
+        assertEquals(60, meanBefore)
+        assertTrue("Dark panel must have mean luma < 120", meanBefore < 120)
+
+        ImageAnalysis.invertLumaInPlace(luma)
+
+        // Every white text pixel (240) -> crisp dark ink (15); every black panel pixel (15) -> bright paper (240)
+        for (idx in 0 until total) {
+            val actual = luma[idx].toInt() and 0xFF
+            val expected = if (idx % 5 == 0) 15 else 240
+            assertEquals("Mismatch at inverted pixel $idx", expected, actual)
+        }
+
+        // Mean after inversion: (20 * 15 + 80 * 240) / 100 = 19500 / 100 = 195 (bright paper)
+        val meanAfter = ImageAnalysis.computeMeanLuma(luma)
+        assertEquals(195, meanAfter)
+        assertEquals(255 - meanBefore, meanAfter)
+
+        // Inverting a second time restores bit-exact original buffer
+        ImageAnalysis.invertLumaInPlace(luma)
+        assertTrue("Double inversion must be bit-exact", originalCopy.contentEquals(luma))
+
+        // Boundary byte values 0 and 255 invert cleanly without signed overflow
+        val extremes = byteArrayOf(0.toByte(), 255.toByte(), 128.toByte())
+        ImageAnalysis.invertLumaInPlace(extremes)
+        assertEquals(255, extremes[0].toInt() and 0xFF)
+        assertEquals(0, extremes[1].toInt() and 0xFF)
+        assertEquals(127, extremes[2].toInt() and 0xFF)
+    }
+
+    @Test
+    fun mergeAndDeduplicateBubblesMergesOverlappingDetectionsAtOrAbove28PercentThreshold() {
+        // Empty merge produces empty list
+        assertTrue(ComicOcrEngine.mergeAndDeduplicateBubbles(emptyList(), emptyList()).isEmpty())
+
+        // 1) Threshold boundary check: >= 28% overlap deduplicates, < 28% stays separate
+        assertTrue(
+            "Exact 28% overlap must deduplicate",
+            ComicOcrEngine.shouldDeduplicateBubbleBoxes(
+                100, 100, 200, 200,
+                172, 100, 272, 200
+            )
+        )
+        assertTrue(
+            "35% overlap must deduplicate",
+            ComicOcrEngine.shouldDeduplicateBubbleBoxes(
+                100, 100, 200, 200,
+                165, 100, 265, 200
+            )
+        )
+        assertFalse(
+            "20% overlap must remain separate",
+            ComicOcrEngine.shouldDeduplicateBubbleBoxes(
+                100, 100, 200, 200,
+                180, 100, 280, 200
+            )
+        )
+
+        // 2) Overlapping detections (>= 28%) merge into 1 bubble keeping the fuller text
+        val existingShort = listOf(intArrayOf(100, 200, 200, 300) to "WAIT")
+        val incomingFuller = listOf(intArrayOf(170, 200, 270, 300) to "WAIT FOR ME!") // 30% overlap
+        val mergedReplace = ComicOcrEngine.mergeAndDeduplicateBubbleCoords(existingShort, incomingFuller)
+        assertEquals("30% overlapping detections must merge into 1 bubble", 1, mergedReplace.size)
+        assertEquals("WAIT FOR ME!", mergedReplace[0].second)
+
+        // 3) When existing text is already longer, incoming 30% overlap is dropped (still 1 bubble)
+        val existingLong = listOf(intArrayOf(100, 200, 200, 300) to "DON'T MOVE A MUSCLE!")
+        val incomingClipped = listOf(intArrayOf(170, 200, 270, 300) to "DON'T MOVE")
+        val mergedKeep = ComicOcrEngine.mergeAndDeduplicateBubbleCoords(existingLong, incomingClipped)
+        assertEquals("30% overlap must not stack a 2nd mask", 1, mergedKeep.size)
+        assertEquals("DON'T MOVE A MUSCLE!", mergedKeep[0].second)
+
+        // 4) Distinct non-overlapping bubbles (and < 28% overlap) remain separate
+        val distinct = ComicOcrEngine.mergeAndDeduplicateBubbleCoords(
+            existing = listOf(intArrayOf(100, 100, 200, 200) to "FIRST BUBBLE"),
+            incoming = listOf(
+                intArrayOf(180, 100, 280, 200) to "SLIGHT 20% TOUCH",
+                intArrayOf(400, 500, 560, 620) to "FAR BUBBLE"
+            )
+        )
+        assertEquals("Non-overlapping / <28% bubbles must stay distinct", 3, distinct.size)
+
+        // 5) Stacked-line merge predicate combines vertically stacked lines inside one Latin/KO bubble
+        assertTrue(
+            "Centered stacked lines within 95% line height must merge into 1 bubble",
+            ComicOcrEngine.shouldMergeStackedRects(
+                aLeft = 100, aTop = 100, aRight = 260, aBottom = 130,
+                bLeft = 130, bTop = 152, bRight = 230, bBottom = 182,
+                langCode = "en"
+            )
+        )
+        assertFalse(
+            "Distant lines separated by large vertical gap must not merge",
+            ComicOcrEngine.shouldMergeStackedRects(
+                aLeft = 100, aTop = 100, aRight = 260, aBottom = 130,
+                bLeft = 100, bTop = 210, bRight = 260, bBottom = 240,
+                langCode = "en"
+            )
+        )
+    }
+
+    @Test
+    fun userSettingsPrivacyDefaultsAndIncognitoModeOverrides() {
+        // 1) Privacy defaults
+        val defaults = UserSettings()
+        assertFalse("incognitoMode must default to false", defaults.incognitoMode)
+        assertTrue("saveTranslationHistory must default to true", defaults.saveTranslationHistory)
+        assertTrue("effectiveSaveHistory must default to true", defaults.effectiveSaveHistory)
+        assertEquals(PhraseCacheMode.SMART_REPEATED, defaults.effectivePhraseCacheMode)
+
+        // 2) Incognito Mode forces effectiveSaveHistory == false and effectivePhraseCacheMode == OFF
+        val incognitoSaveAll = UserSettings(
+            incognitoMode = true,
+            saveTranslationHistory = true,
+            phraseCacheMode = PhraseCacheMode.SAVE_ALL
+        )
+        assertFalse(
+            "Incognito mode must disable effectiveSaveHistory even when saveTranslationHistory is true",
+            incognitoSaveAll.effectiveSaveHistory
+        )
+        assertEquals(
+            PhraseCacheMode.OFF,
+            incognitoSaveAll.effectivePhraseCacheMode
+        )
+
+        val incognitoSmart = UserSettings(
+            incognitoMode = true,
+            saveTranslationHistory = true,
+            phraseCacheMode = PhraseCacheMode.SMART_REPEATED
+        )
+        assertFalse(incognitoSmart.effectiveSaveHistory)
+        assertEquals(PhraseCacheMode.OFF, incognitoSmart.effectivePhraseCacheMode)
+
+        // 3) History disabled outside Incognito Mode disables effectiveSaveHistory while keeping phraseCacheMode
+        for (configuredMode in PhraseCacheMode.values()) {
+            val noHistory = UserSettings(
+                incognitoMode = false,
+                saveTranslationHistory = false,
+                phraseCacheMode = configuredMode
+            )
+            assertFalse(
+                "effectiveSaveHistory must be false when saveTranslationHistory is false",
+                noHistory.effectiveSaveHistory
+            )
+            assertEquals(
+                "effectivePhraseCacheMode must preserve $configuredMode when incognitoMode is false",
+                configuredMode,
+                noHistory.effectivePhraseCacheMode
+            )
+        }
+    }
 }
+

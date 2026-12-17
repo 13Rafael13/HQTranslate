@@ -27,13 +27,14 @@
 
     <application
         android:name=".HQTranslateApp"
-        android:allowBackup="true"
+        android:allowBackup="false"
         android:icon="@drawable/ic_launcher_foreground"
         android:label="@string/app_name"
         android:largeHeap="false"
         android:roundIcon="@drawable/ic_launcher_foreground"
         android:supportsRtl="true"
-        android:theme="@style/Theme.HQTranslate">
+        android:theme="@style/Theme.HQTranslate"
+        android:usesCleartextTraffic="false">
 
         <!-- Auto-download shared OCR models (Latin, Japanese, Korean) via Google Play Services -->
         <meta-data

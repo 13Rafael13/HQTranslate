@@ -179,7 +179,7 @@ class FastOfflineTranslator {
 
         val normalizedInput = normalizeComicCaseForTranslation(protectedInput)
         val wordCount = countWords(protectedInput)
-        val shouldRunDeep = lang == "en" && (useDeepMultiPass || wordCount <= 4)
+        val shouldRunDeep = lang == "en" && (useDeepMultiPass || wordCount <= 3)
         val translator = getOrCreateTranslator(lang)
 
         val (rawTranslated, succeeded) = if (shouldRunDeep) {
@@ -251,11 +251,11 @@ class FastOfflineTranslator {
     }
 
     /**
-     * Multi-pass heavy re-translation on the offline ML Kit model for repeated, short/ambiguous
-     * (<= 4 words like "THAT WAS" / "AND THEN" / "QUICKLY NOW"), or suspicious Pass 1 outputs:
+     * Fast capped two-pass offline re-translation on the ML Kit model:
      *  - Pass 1: Normalized sentence
-     *  - Pass 2: Context-augmented sentence (previous bubble or "She said: <norm>." framing)
-     *  - Pass 3: Lowercase/punctuation-adjusted variant if Pass 1 and Pass 2 disagree or look untranslated
+     *  - Pass 2: Context-augmented sentence (previous bubble or "She said: <norm>." framing),
+     *    executed ONLY when Pass 1 looks untranslated/identical to English OR wordCount <= 3
+     *    without an idiom dictionary/fix hit. Never runs a 3rd pass.
      */
     internal suspend fun deepTranslateWithConsensus(
         translator: Translator,
@@ -277,62 +277,40 @@ class FastOfflineTranslator {
             candidates.add(pass1Fixed)
         }
 
-        // Pass 2: Context-augmented translation
-        val pass2Raw = runCatching {
-            if (!previousEnContext.isNullOrBlank()) {
-                val prevNorm = normalizeComicCaseForTranslation(previousEnContext.trim())
-                val combined = translator.translate("$prevNorm\n$normalizedInput").await()
-                val lines = combined.lines().map { it.trim() }.filter { it.isNotBlank() }
-                if (lines.size >= 2) lines.last() else null
-            } else {
-                val origHadPeriod = normalizedInput.trimEnd().endsWith(".")
-                val framedInput = buildString {
-                    append("She said: ")
-                    append(normalizedInput.trim())
-                    val lastCh = normalizedInput.trim().lastOrNull()
-                    if (lastCh != '.' && lastCh != '!' && lastCh != '?') {
-                        append('.')
-                    }
-                }
-                val framedPt = translator.translate(framedInput).await()
-                stripFramingPrefix(framedPt, stripTrailingPeriod = !origHadPeriod)
-            }
-        }.getOrNull()
-
-        val pass2Fixed = pass2Raw
-            ?.takeIf { it.isNotBlank() }
-            ?.let { ComicIdiomsDictionary.fixLiteralPortugueseMistakes(originalEn, it) }
-        if (!pass2Fixed.isNullOrBlank()) {
-            candidates.add(pass2Fixed)
-        }
-
-        // Pass 3: Lowercase/exclamation-adjusted variant if Pass 1 and Pass 2 disagree or match English verbatim
-        val pass1And2Agree = !pass2Fixed.isNullOrBlank() &&
-            normalizeForConsensus(pass1Fixed) == normalizeForConsensus(pass2Fixed)
         val pass1Suspicious = looksUntranslatedOrSuspicious(originalEn, pass1Fixed)
+        val wordCount = countWords(originalEn)
+        val hadIdiomHit = pass1Fixed != pass1Raw ||
+            ComicIdiomsDictionary.lookupExactPhrase(originalEn) != null
+        val needsPass2 = pass1Suspicious || (wordCount <= 3 && !hadIdiomHit)
 
-        if (!pass1And2Agree || pass1Suspicious) {
-            val trimmedNorm = normalizedInput.trim()
-            val lastChar = trimmedNorm.lastOrNull()
-            val addedExclamation = lastChar != '.' && lastChar != '!' && lastChar != '?'
-            val variantInput = if (addedExclamation) {
-                "${trimmedNorm.lowercase(Locale.ROOT)}!"
-            } else {
-                trimmedNorm.trimEnd('.', '!', '?').lowercase(Locale.ROOT)
-            }
-            if (variantInput.isNotBlank() && variantInput != normalizedInput) {
-                val pass3Raw = runCatching { translator.translate(variantInput).await() }.getOrNull()
-                if (!pass3Raw.isNullOrBlank()) {
-                    val cleanedPass3 = if (addedExclamation && pass3Raw.endsWith("!")) {
-                        pass3Raw.dropLast(1).trim()
-                    } else {
-                        pass3Raw.trim()
+        if (needsPass2) {
+            // Pass 2 (hard cap: at most 2 ML Kit Translate calls): Context-augmented translation
+            val pass2Raw = runCatching {
+                if (!previousEnContext.isNullOrBlank()) {
+                    val prevNorm = normalizeComicCaseForTranslation(previousEnContext.trim())
+                    val combined = translator.translate("$prevNorm\n$normalizedInput").await()
+                    val lines = combined.lines().map { it.trim() }.filter { it.isNotBlank() }
+                    if (lines.size >= 2) lines.last() else null
+                } else {
+                    val origHadPeriod = normalizedInput.trimEnd().endsWith(".")
+                    val framedInput = buildString {
+                        append("She said: ")
+                        append(normalizedInput.trim())
+                        val lastCh = normalizedInput.trim().lastOrNull()
+                        if (lastCh != '.' && lastCh != '!' && lastCh != '?') {
+                            append('.')
+                        }
                     }
-                    val pass3Fixed = ComicIdiomsDictionary.fixLiteralPortugueseMistakes(originalEn, cleanedPass3)
-                    if (pass3Fixed.isNotBlank()) {
-                        candidates.add(pass3Fixed)
-                    }
+                    val framedPt = translator.translate(framedInput).await()
+                    stripFramingPrefix(framedPt, stripTrailingPeriod = !origHadPeriod)
                 }
+            }.getOrNull()
+
+            val pass2Fixed = pass2Raw
+                ?.takeIf { it.isNotBlank() }
+                ?.let { ComicIdiomsDictionary.fixLiteralPortugueseMistakes(originalEn, it) }
+            if (!pass2Fixed.isNullOrBlank()) {
+                candidates.add(pass2Fixed)
             }
         }
 

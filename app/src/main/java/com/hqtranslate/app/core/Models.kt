@@ -71,3 +71,19 @@ data class ScreenTranslationResult(
     val sourceLanguageMode: SourceLanguageMode = SourceLanguageMode.AUTO,
     val activeComicTitle: String = "Geral"
 )
+
+data class CustomWorkArea(
+    val left: Float = 0.0f,
+    val top: Float = 0.04f,
+    val right: Float = 1.0f,
+    val bottom: Float = 0.96f
+) {
+    val isValid: Boolean
+        get() = left in 0f..0.88f &&
+            top in 0f..0.90f &&
+            right in 0.12f..1f &&
+            bottom in 0.10f..1f &&
+            (right - left) >= 0.12f &&
+            (bottom - top) >= 0.10f
+}
+
