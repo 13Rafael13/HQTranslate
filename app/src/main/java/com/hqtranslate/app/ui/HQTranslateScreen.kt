@@ -145,6 +145,17 @@ fun HQTranslateAppUi(
                         },
                         label = { Text("Memória") }
                     )
+                    NavigationBarItem(
+                        selected = selectedTab == 3,
+                        onClick = { selectedTab = 3 },
+                        icon = {
+                            Icon(
+                                painter = painterResource(R.drawable.ic_hq_translate),
+                                contentDescription = null
+                            )
+                        },
+                        label = { Text("Legendas") }
+                    )
                 }
             }
         ) { innerPadding ->
@@ -165,6 +176,7 @@ fun HQTranslateAppUi(
                     )
                     1 -> GlossaryTab(app = app)
                     2 -> MemoryHistoryTab(app = app)
+                    3 -> SrtSubtitleTab(app = app)
                 }
             }
         }

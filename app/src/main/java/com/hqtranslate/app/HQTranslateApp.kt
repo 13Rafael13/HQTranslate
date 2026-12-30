@@ -11,6 +11,7 @@ import com.hqtranslate.app.translation.ContextMemory
 import com.hqtranslate.app.translation.FastOfflineTranslator
 import com.hqtranslate.app.translation.FrequencyLearner
 import com.hqtranslate.app.translation.MiniLlmRevisor
+import kotlinx.coroutines.launch
 
 /**
  * Lazy-initialized Application container so idle RAM stays minimal on 4GB devices.
@@ -29,7 +30,10 @@ class HQTranslateApp : Application() {
     val frequencyLearner: FrequencyLearner by lazy { FrequencyLearner(this) }
     val ocrEngine: ComicOcrEngine by ocrEngineLazy
     val fastTranslator: FastOfflineTranslator by fastTranslatorLazy
-    val miniLlmRevisor: MiniLlmRevisor by lazy { MiniLlmRevisor() }
+    val miniLlmRevisor: MiniLlmRevisor by lazy { MiniLlmRevisor(this) }
+    val srtSession: com.hqtranslate.app.srt.SrtSessionManager by lazy {
+        com.hqtranslate.app.srt.SrtSessionManager(this)
+    }
 
     @Volatile
     var onExtraIdleCleanup: (() -> Unit)? = null
@@ -49,6 +53,20 @@ class HQTranslateApp : Application() {
                 runCatching { onExtraIdleCleanup?.invoke() }
             }
         )
+    }
+
+    private val appScope = kotlinx.coroutines.CoroutineScope(
+        kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.IO
+    )
+
+    override fun onCreate() {
+        super.onCreate()
+        // Auto-fetch core offline packs (PT target + EN, JA, KO sources) silently when online
+        appScope.launch {
+            runCatching {
+                fastTranslator.ensureCoreModelsDownloaded(listOf("en", "ja", "ko"))
+            }
+        }
     }
 
     override fun onTrimMemory(level: Int) {

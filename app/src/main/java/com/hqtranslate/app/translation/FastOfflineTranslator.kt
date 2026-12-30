@@ -89,6 +89,23 @@ class FastOfflineTranslator {
         }.getOrDefault(false)
     }
 
+    /**
+     * Downloads the core offline models (Portuguese target + EN, JA, KO sources by default)
+     * in sequence so the app stays low-RAM and works without Wi-Fi once fetched.
+     * Returns a map of language code -> ready status.
+     */
+    suspend fun ensureCoreModelsDownloaded(
+        sourceLangCodes: List<String> = listOf("en", "ja", "ko")
+    ): Map<String, Boolean> {
+        val results = LinkedHashMap<String, Boolean>()
+        for (raw in sourceLangCodes) {
+            val code = normalizeLangCode(raw)
+            val already = isModelDownloaded(code)
+            results[code] = if (already) true else ensureModelDownloaded(code)
+        }
+        return results
+    }
+
     suspend fun detectLanguageCode(text: String, preference: SourceLanguageMode): String {
         if (preference != SourceLanguageMode.AUTO && preference.code != null) {
             return normalizeLangCode(preference.code)

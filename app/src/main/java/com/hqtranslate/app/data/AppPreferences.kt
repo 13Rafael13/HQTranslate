@@ -29,7 +29,9 @@ data class UserSettings(
     val customWorkAreaEnabled: Boolean = false,
     val customWorkArea: CustomWorkArea = CustomWorkArea(),
     val incognitoMode: Boolean = false,
-    val saveTranslationHistory: Boolean = true
+    val saveTranslationHistory: Boolean = true,
+    val miniLlmModelPath: String = "",
+    val useMiniLlmForSrt: Boolean = true
 ) {
     val effectiveSaveHistory: Boolean
         get() = !incognitoMode && saveTranslationHistory
@@ -136,6 +138,8 @@ class AppPreferences(context: Context) {
             .putFloat(KEY_CUSTOM_AREA_BOTTOM, next.customWorkArea.bottom)
             .putBoolean(KEY_INCOGNITO_MODE, next.incognitoMode)
             .putBoolean(KEY_SAVE_TRANSLATION_HISTORY, next.saveTranslationHistory)
+            .putString(KEY_MINI_LLM_MODEL_PATH, next.miniLlmModelPath)
+            .putBoolean(KEY_USE_MINI_LLM_FOR_SRT, next.useMiniLlmForSrt)
             .apply()
     }
 
@@ -162,5 +166,7 @@ class AppPreferences(context: Context) {
         private const val KEY_CUSTOM_AREA_BOTTOM = "custom_area_bottom"
         private const val KEY_INCOGNITO_MODE = "incognito_mode"
         private const val KEY_SAVE_TRANSLATION_HISTORY = "save_translation_history"
+        private const val KEY_MINI_LLM_MODEL_PATH = "mini_llm_model_path"
+        private const val KEY_USE_MINI_LLM_FOR_SRT = "use_mini_llm_for_srt"
     }
 }

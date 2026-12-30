@@ -12,3 +12,7 @@
 -dontwarn com.google.errorprone.**
 -dontwarn javax.annotation.**
 
+# Keep MediaPipe tasks-genai (loaded on-demand for Stage 2 SRT revision)
+-keep class com.google.mediapipe.** { *; }
+-dontwarn com.google.mediapipe.**
+

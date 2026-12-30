@@ -92,6 +92,9 @@ dependencies {
     // Stage 1: Fast offline neural translator (EN/ES/JA/KO -> PT, ~50MB RAM)
     implementation("com.google.mlkit:translate:17.0.3")
 
+    // Stage 2 (on-demand for SRT revision): MediaPipe LLM Inference, unloaded immediately after use
+    implementation("com.google.mediapipe:tasks-genai:0.10.22")
+
     testImplementation("junit:junit:4.13.2")
     debugImplementation("androidx.compose.ui:ui-tooling")
 }
