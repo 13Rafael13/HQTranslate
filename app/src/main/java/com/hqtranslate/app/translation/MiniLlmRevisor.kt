@@ -180,6 +180,26 @@ class MiniLlmRevisor(private val appContext: Context? = null) {
         polished to usedLlm
     }
 
+    @Volatile
+    private var lastGlossaryKey: List<GlossaryEntry>? = null
+    @Volatile
+    private var lastCompiledGlossary: List<Pair<Regex, String>> = emptyList()
+
+    private fun getCompiledGlossary(glossary: List<GlossaryEntry>): List<Pair<Regex, String>> {
+        if (glossary.isEmpty()) return emptyList()
+        if (glossary === lastGlossaryKey) return lastCompiledGlossary
+        val compiled = glossary.mapNotNull { entry ->
+            val term = entry.originalTerm
+            if (term.isBlank()) return@mapNotNull null
+            val hasNonAscii = term.any { it.code >= 128 }
+            val pattern = if (hasNonAscii) Regex.escape(term) else "\\b${Regex.escape(term)}\\b"
+            Regex(pattern, RegexOption.IGNORE_CASE) to Regex.escapeReplacement(entry.effectiveTarget)
+        }
+        lastGlossaryKey = glossary
+        lastCompiledGlossary = compiled
+        return compiled
+    }
+
     internal fun applyComicHeuristicPolish(
         originalEn: String,
         draftPt: String,
@@ -213,33 +233,16 @@ class MiniLlmRevisor(private val appContext: Context? = null) {
             }
         }
 
-        // 4) Always preserve emphatic comic punctuation from original ("?!" / "...")
-        val origTrim = originalEn.trim()
-        if (origTrim.endsWith("?!") && !text.endsWith("?!")) {
-            text = text.trimEnd('?', '!', '.') + "?!"
-        } else if (origTrim.endsWith("...") && !text.endsWith("...")) {
-            text = text.trimEnd('.') + "..."
-        }
-
-        // 5) Keep consistent capitalization if original started uppercase (including after leading "...")
-        val firstOrigLetter = origTrim.firstOrNull { it.isLetter() }
-        if (text.isNotEmpty() && firstOrigLetter?.isUpperCase() == true) {
-            val firstTextLetterIdx = text.indexOfFirst { it.isLetter() }
-            if (firstTextLetterIdx == 0) {
-                text = text.replaceFirstChar { it.uppercaseChar() }
-            } else if (firstTextLetterIdx > 0 && text.startsWith("...")) {
-                val chars = text.toCharArray()
-                chars[firstTextLetterIdx] = chars[firstTextLetterIdx].uppercaseChar()
-                text = String(chars)
-            }
-        }
+        // 4) PT-BR orthography, punctuation spacing, emphatic punctuation & capitalization
+        text = PortugueseOrthography.normalizeLine(text, originalEn)
 
         return text
     }
 
     /**
      * Multi-line-safe heuristic polish for SRT subtitles.
-     * Preserves line breaks ("\n") and speaker dashes ("- ") line by line.
+     * Preserves outer simple HTML tags (<i>...</i>), line breaks ("\n"), speaker dashes ("- "),
+     * and applies PT-BR orthography rules line by line.
      */
     internal fun applySubtitleHeuristicPolish(
         originalText: String,
@@ -250,42 +253,48 @@ class MiniLlmRevisor(private val appContext: Context? = null) {
         val normalized = draftPt.replace("\r\n", "\n").replace("\r", "\n")
         val origLines = originalText.replace("\r\n", "\n").replace("\r", "\n").split("\n")
         val draftLines = normalized.split("\n")
+        val compiledGlossary = getCompiledGlossary(glossary)
 
         return draftLines.mapIndexed { idx, rawLine ->
             val trimmed = rawLine.trim()
             if (trimmed.isEmpty()) return@mapIndexed ""
 
-            val origLine = origLines.getOrElse(idx) { originalText }.trim()
-            val hasDash = trimmed.startsWith("- ") || trimmed.startsWith("-") && trimmed.length > 1 && trimmed[1].isWhitespace()
-            val body = if (hasDash) trimmed.removePrefix("-").trim() else trimmed
+            val (preTag, rawBody, sufTag) = com.hqtranslate.app.srt.SrtParser.stripOuterTags(trimmed)
+            val origRaw = origLines.getOrElse(idx) { originalText }.trim()
+            val (_, origPlain, _) = com.hqtranslate.app.srt.SrtParser.stripOuterTags(origRaw)
+
+            val hasDash = rawBody.startsWith("- ") ||
+                rawBody.startsWith("–") ||
+                rawBody.startsWith("—") ||
+                (rawBody.startsWith("-") && rawBody.length > 1 && rawBody[1].isLetterOrDigit())
+            val body = if (hasDash) {
+                rawBody.trimStart('-', '–', '—', ' ', '\t')
+            } else {
+                rawBody
+            }
+            val origBody = origPlain.trimStart('-', '–', '—', ' ', '\t')
 
             var line = body.replace(HORIZONTAL_WS_REGEX, " ")
-            line = applyGlossary(line, glossary)
+            for ((regex, replacement) in compiledGlossary) {
+                line = regex.replace(line, replacement)
+            }
             line = applyGenderConsistency(line, glossary)
-            line = ComicIdiomsDictionary.fixLiteralPortugueseMistakes(origLine, line)
+            line = ComicIdiomsDictionary.fixLiteralPortugueseMistakes(origBody, line)
 
             for ((pattern, replacement) in COMIC_REPLACEMENTS) {
                 line = pattern.replace(line, replacement)
             }
 
-            if (hasDash) "- $line" else line
+            line = PortugueseOrthography.normalizeLine(line, origBody)
+            val dashed = if (hasDash && line.isNotEmpty()) "- $line" else line
+            "$preTag$dashed$sufTag"
         }.filter { it.isNotEmpty() }.joinToString("\n")
     }
 
     private fun applyGlossary(input: String, glossary: List<GlossaryEntry>): String {
         var text = input
-        for (entry in glossary) {
-            val term = entry.originalTerm
-            if (term.isNotBlank()) {
-                val hasNonAscii = term.any { it.code >= 128 }
-                val pattern = if (hasNonAscii) {
-                    Regex.escape(term)
-                } else {
-                    "\\b${Regex.escape(term)}\\b"
-                }
-                val regex = Regex(pattern, RegexOption.IGNORE_CASE)
-                text = regex.replace(text, Regex.escapeReplacement(entry.effectiveTarget))
-            }
+        for ((regex, replacement) in getCompiledGlossary(glossary)) {
+            text = regex.replace(text, replacement)
         }
         return text
     }
