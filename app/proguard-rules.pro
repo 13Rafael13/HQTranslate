@@ -15,4 +15,7 @@
 # Keep MediaPipe tasks-genai (loaded on-demand for Stage 2 SRT revision)
 -keep class com.google.mediapipe.** { *; }
 -dontwarn com.google.mediapipe.**
+-dontwarn javax.lang.model.**
+-dontwarn com.google.auto.value.**
+-dontwarn autovalue.shaded.**
 
