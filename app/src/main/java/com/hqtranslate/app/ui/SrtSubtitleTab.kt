@@ -462,7 +462,8 @@ fun SrtSubtitleTab(app: HQTranslateApp) {
             }
             itemsIndexed(
                 items = previewCues,
-                key = { idx, cue -> "${cue.index}_$idx" }
+                key = { idx, cue -> "${cue.index}_$idx" },
+                contentType = { _, _ -> "srt_preview" }
             ) { _, cue ->
                 Column(
                     modifier = Modifier

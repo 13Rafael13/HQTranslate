@@ -66,6 +66,7 @@ class SrtTranslator(
         initialLlmInvoked: Int = 0,
         initialLlmRevised: Int = 0,
         initialStage1Failed: Int = 0,
+        incognitoMode: Boolean = false,
         onProgress: (SrtProgress) -> Unit
     ): SrtBatchResult {
         val total = initialCues.size
@@ -74,6 +75,7 @@ class SrtTranslator(
         var llmInvoked = initialLlmInvoked
         var llmRevised = initialLlmRevised
         var stage1Failed = initialStage1Failed
+        activeIncognitoMode = incognitoMode
 
         ramManager.beginActiveScan()
         try {
@@ -296,6 +298,8 @@ class SrtTranslator(
         }
     }
 
+        private var activeIncognitoMode: Boolean = false
+
     private fun saveCheckpoint(
         fileName: String,
         sourceLangCode: String,
@@ -305,6 +309,7 @@ class SrtTranslator(
         stage1Failed: Int,
         cues: List<SrtCue>
     ) {
+        if (activeIncognitoMode) return
         checkpointStore.save(
             SrtCheckpoint(
                 fileName = fileName,

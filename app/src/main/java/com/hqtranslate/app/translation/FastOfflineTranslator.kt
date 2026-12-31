@@ -81,12 +81,35 @@ class FastOfflineTranslator {
         return ptReady && srcReady
     }
 
+    private val downloadMutex = kotlinx.coroutines.sync.Mutex()
+
     suspend fun ensureModelDownloaded(sourceLangCode: String = "en"): Boolean {
+        val code = normalizeLangCode(sourceLangCode)
+        if (isModelDownloaded(code)) return true
+
         val conditions = DownloadConditions.Builder().build()
-        return runCatching {
-            getOrCreateTranslator(sourceLangCode).downloadModelIfNeeded(conditions).await()
-            true
-        }.getOrDefault(false)
+        return downloadMutex.lock().let {
+            try {
+                if (isModelDownloaded(code)) return@let true
+                val downloaded = kotlinx.coroutines.withTimeoutOrNull(MODEL_DOWNLOAD_TIMEOUT_MS) {
+                    runCatching {
+                        val modelManager = RemoteModelManager.getInstance()
+                        val ptModel = TranslateRemoteModel.Builder(TranslateLanguage.PORTUGUESE).build()
+                        val srcModel = TranslateRemoteModel.Builder(toTranslateLanguage(code)).build()
+                        if (!modelManager.isModelDownloaded(ptModel).await()) {
+                            modelManager.download(ptModel, conditions).await()
+                        }
+                        if (!modelManager.isModelDownloaded(srcModel).await()) {
+                            modelManager.download(srcModel, conditions).await()
+                        }
+                        true
+                    }.getOrDefault(false)
+                } ?: false
+                downloaded
+            } finally {
+                downloadMutex.unlock()
+            }
+        }
     }
 
     /**
@@ -396,6 +419,7 @@ class FastOfflineTranslator {
     }
 
     companion object {
+        private const val MODEL_DOWNLOAD_TIMEOUT_MS = 45_000L
         private val PLACEHOLDER_REGEX = Regex("HQTERM\\d+X")
         private val PLACEHOLDER_INDEX_REGEX = Regex("HQTERM(\\d+)X", RegexOption.IGNORE_CASE)
         private val WHITESPACE_REGEX = Regex("\\s+")

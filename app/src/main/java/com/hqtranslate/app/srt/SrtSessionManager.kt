@@ -179,6 +179,7 @@ class SrtSessionManager(private val app: HQTranslateApp) {
                     initialLlmInvoked = initialLlmInvoked,
                     initialLlmRevised = initialLlmRevised,
                     initialStage1Failed = initialStage1Failed,
+                    incognitoMode = settings.incognitoMode,
                     onProgress = { progress ->
                         _state.update { it.copy(progress = progress) }
                     }

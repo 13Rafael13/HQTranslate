@@ -173,6 +173,7 @@ class ScreenTranslatorService : Service() {
         app.contextMemory.clearAll()
         app.phraseCache.clear()
         app.frequencyLearner.clear()
+        runCatching { app.srtSession.discardCheckpoint() }
     }
 
     override fun onCreate() {

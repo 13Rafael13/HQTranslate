@@ -1,5 +1,6 @@
 package com.hqtranslate.app.ui
 
+import android.widget.Toast
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -15,7 +16,9 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Delete
@@ -201,6 +204,7 @@ private fun DashboardTab(
     val autoNamesCount by app.frequencyLearner.autoDetectedNamesCount.collectAsState()
     val readerProfiles by app.readerProfiles.profiles.collectAsState()
     val scope = rememberCoroutineScope()
+    val context = LocalContext.current
 
     var downloadedModels by remember { mutableStateOf<Map<String, Boolean>>(emptyMap()) }
     var downloadingModels by remember { mutableStateOf<Set<String>>(emptySet()) }
@@ -227,6 +231,13 @@ private fun DashboardTab(
             val ok = app.fastTranslator.ensureModelDownloaded(code)
             downloadedModels = downloadedModels + (code to ok)
             downloadingModels = downloadingModels - code
+            if (!ok) {
+                Toast.makeText(
+                    context,
+                    "Não foi possível baixar (${code.uppercase()}). Verifique a internet ou limpe o cache do Google Play Services.",
+                    Toast.LENGTH_LONG
+                ).show()
+            }
         }
     }
 
@@ -1174,7 +1185,7 @@ private fun GlossaryTab(app: HQTranslateApp) {
             }
         }
 
-        items(activeEntries, key = { it.id }) { entry ->
+        items(activeEntries, key = { it.id }, contentType = { "glossary_entry" }) { entry ->
             Card(
                 colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
                 shape = RoundedCornerShape(12.dp)
@@ -1301,8 +1312,13 @@ private fun MemoryHistoryTab(app: HQTranslateApp) {
                 color = Color(0xFFA0A7C0)
             )
         } else {
+            val reversedHistory = remember(history) { history.asReversed() }
             LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                items(history.reversed()) { item ->
+                itemsIndexed(
+                    items = reversedHistory,
+                    key = { idx, item -> "${idx}_${item.originalEn.hashCode()}" },
+                    contentType = { _, _ -> "history_item" }
+                ) { _, item ->
                     Card(
                         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
                         shape = RoundedCornerShape(12.dp)
